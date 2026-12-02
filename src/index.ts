@@ -17,6 +17,7 @@ import { isMessageAddressed } from "./addressing-gate.js";
 import { formatUserPromptWithAttribution, unwrapMessageContent, type ExtractedMessage } from "./message-extractor.js";
 import { ChatHistoryBuffer } from "./chat-history-buffer.js";
 import { ChatHistoryStore } from "./chat-history-store.js";
+import { MessageDebouncer } from "./message-debouncer.js";
 
 export interface GroupMetadataCacheEntry {
   count: number;
@@ -44,6 +45,9 @@ export interface InboundMessageHandlerDeps {
   mediaManager: Pick<MediaManager, "downloadAndSaveImage" | "downloadAndSaveDocument">;
   chatHistoryBuffer: ChatHistoryBuffer;
   groupMetadataCache: Map<string, GroupMetadataCacheEntry>;
+  debounceEnabled?: boolean;
+  debounceMs?: number;
+  debouncer?: MessageDebouncer;
 }
 
 /**
@@ -61,6 +65,28 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
     chatHistoryBuffer,
     groupMetadataCache,
   } = deps;
+
+  const activeDebouncer =
+    deps.debouncer ??
+    (deps.debounceEnabled && (deps.debounceMs ?? 2000) > 0
+      ? new MessageDebouncer({
+          debounceMs: deps.debounceMs ?? 2000,
+          onFlush: async (batch) => {
+            await agentManager.deliverMessage(
+              batch.sessionId,
+              batch.chatJid,
+              batch.combinedPrompt,
+              waLink as any,
+              batch.images,
+              batch.preambleInfo,
+              batch.messageKeys
+            );
+          },
+          onError: (err, sessionId) => {
+            logger.error({ err, sessionId }, "Error delivering coalesced messages to agent");
+          },
+        })
+      : undefined);
 
   return async (msg: ExtractedMessage, sock: any): Promise<void> => {
     const isGroup = Boolean(isJidGroup(msg.chatJid));
@@ -161,6 +187,7 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
         await waLink.markAsRead(messageKey);
       }
       if (!registry.findActiveByChatJid(msg.chatJid)) {
+        activeDebouncer?.cancelByChatJid(msg.chatJid);
         chatHistoryBuffer.clear(msg.chatJid);
       }
       await waLink.sendMessage(msg.chatJid, decision.text);
@@ -168,6 +195,30 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
     }
 
     if (decision.type === "steer") {
+      if (
+        activeDebouncer &&
+        activeDebouncer.hasPending(decision.sessionId) &&
+        !agentManager.isSessionStreaming(decision.sessionId)
+      ) {
+        const ambientContext = isGroup ? chatHistoryBuffer.flushFormattedContext(msg.chatJid) : undefined;
+        const attributedSteer = formatUserPromptWithAttribution({
+          text: decision.text,
+          senderName: msg.senderName,
+          senderPhone: msg.senderPhone,
+          senderLid: msg.senderLid,
+          isGroup,
+          groupSubject,
+          quoted: msg.quoted,
+          ambientContext,
+        });
+        activeDebouncer.enqueue(decision.sessionId, msg.chatJid, {
+          attributedPrompt: attributedSteer,
+          preambleInfo: { isGroup, groupSubject, groupDescription, groupAdmins, participantCount },
+          messageKey,
+        });
+        return;
+      }
+
       try {
         const steered = await agentManager.steerSession(
           decision.sessionId,
@@ -186,6 +237,11 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
     }
 
     if (decision.type === "forward") {
+      // Reserve an ordered slot and flush ambient context immediately on arrival so async
+      // media downloads cannot reorder messages or let trailing text flush prematurely.
+      const slot = activeDebouncer ? activeDebouncer.reserve(decision.sessionId, msg.chatJid) : undefined;
+      const ambientContext = isGroup ? chatHistoryBuffer.flushFormattedContext(msg.chatJid) : undefined;
+
       try {
         let images: ImageContent[] | undefined;
         let promptText = decision.text;
@@ -209,6 +265,7 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
               ? `${imgNotice}\n${promptText}`
               : imgNotice;
           } catch (mediaErr) {
+            slot?.abort();
             logger.error({ err: mediaErr, sessionId: decision.sessionId }, "Failed to download image message");
             if (messageKey) {
               await waLink.markAsRead(messageKey);
@@ -258,6 +315,7 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
             const docNotice = `[Attached Document: "${saved.fileName}" saved at "${saved.filePath}" (${sizeKb} KB, mime: ${saved.mimeType})]`;
             promptText = promptText ? `${docNotice}\n${promptText}` : docNotice;
           } catch (mediaErr) {
+            slot?.abort();
             logger.error({ err: mediaErr, sessionId: decision.sessionId }, "Failed to download document message");
             if (messageKey) {
               await waLink.markAsRead(messageKey);
@@ -283,17 +341,27 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
           }
         }
 
-        const ambientContext = isGroup ? chatHistoryBuffer.flushFormattedContext(msg.chatJid) : undefined;
-
         const attributedPrompt = formatUserPromptWithAttribution({
           text: promptText,
           senderName: msg.senderName,
           senderPhone: msg.senderPhone,
+          senderLid: msg.senderLid,
           isGroup,
           groupSubject,
           quoted: msg.quoted,
           ambientContext,
         });
+
+        const preambleInfo = { isGroup, groupSubject, groupDescription, groupAdmins, participantCount };
+        if (slot) {
+          slot.commit({
+            attributedPrompt,
+            images,
+            preambleInfo,
+            messageKey,
+          });
+          return;
+        }
 
         await agentManager.deliverMessage(
           decision.sessionId,
@@ -301,10 +369,11 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
           attributedPrompt,
           waLink as any,
           images,
-          { isGroup, groupSubject, groupDescription, groupAdmins, participantCount },
+          preambleInfo,
           messageKey
         );
       } catch (err) {
+        slot?.abort();
         logger.error({ err, sessionId: decision.sessionId }, "Error delivering message to agent");
       }
     }
@@ -414,12 +483,36 @@ export async function main() {
     },
   });
 
+  const messageDebouncer =
+    config.messageDebounceEnabled && config.messageDebounceMs > 0
+      ? new MessageDebouncer({
+          debounceMs: config.messageDebounceMs,
+          onFlush: async (batch) => {
+            await agentManager.deliverMessage(
+              batch.sessionId,
+              batch.chatJid,
+              batch.combinedPrompt,
+              waLink,
+              batch.images,
+              batch.preambleInfo,
+              batch.messageKeys
+            );
+          },
+          onError: (err, sessionId) => {
+            logger.error({ err, sessionId }, "Error delivering coalesced messages to agent");
+          },
+        })
+      : undefined;
+
   // Initialize Session Gatekeeper
   const gatekeeper = new SessionGatekeeper({
     secretWord: config.secretWord,
     registry,
     sessionExistsOnDisk: (uuid) => agentManager.sessionExistsOnDisk(uuid),
-    onSessionPaused: (id) => agentManager.disposeSession(id),
+    onSessionPaused: async (id) => {
+      messageDebouncer?.cancelSession(id);
+      await agentManager.disposeSession(id);
+    },
     onSessionResumed: async (id) => {
       await scheduler.catchUpSession(id);
     },
@@ -465,11 +558,13 @@ export async function main() {
     mediaManager,
     chatHistoryBuffer,
     groupMetadataCache,
+    debouncer: messageDebouncer,
   });
 
   const shutdown = async (signal: string) => {
     logger.info({ signal }, "Shutting down gracefully...");
     scheduler.stop();
+    messageDebouncer?.cancelAll();
     await waLink.stop();
     await agentManager.disposeAll();
     chatHistoryStore.close();

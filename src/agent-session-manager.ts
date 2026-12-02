@@ -821,6 +821,11 @@ export class AgentSessionManager {
     }
   }
 
+  isSessionStreaming(sessionId: string): boolean {
+    const session = this.liveSessions.get(sessionId);
+    return Boolean(session && (session as any).isStreaming);
+  }
+
   async steerSession(
     sessionId: string,
     chatJid: string,
