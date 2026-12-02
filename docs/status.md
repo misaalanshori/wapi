@@ -253,3 +253,10 @@
 - [x] **Issue 2 (P0):** Enforced one active session per `chat_jid` in SQLite (`idx_sessions_one_active_per_chat`), serialized `SessionGatekeeper.handleMessage` per chat, rebound cross-chat migrated sessions & `meta.json`, deduplicated concurrent `getOrCreateSession`, fenced paused turns/compaction via `sessionEpochs`, reset `fallbackActiveSessions` on dispose, displayed active fallback model in `/session`, and cleared `ChatHistoryBuffer` on pause (`tests/regressions/session-lifecycle-state-machine.regression.test.ts`)
 - [x] **Issue 3 (P1):** Recovered `WhatsAppLink.scheduleReconnect` when `start()` rejects, fenced `start()` against `stop()` and superseded sockets, and tracked/reset per-ID TTL timers in `EchoTracker` (`tests/regressions/whatsapp-link-state-machine.regression.test.ts`)
 - [x] **Issue 4 (P2):** Serialized progress bubble flushes (`progressFlushChain`) before final reply and `finally`, and invoked `session.steer()` synchronously before awaiting `markAsRead` (`tests/regressions/turn-progress-steer.regression.test.ts`)
+
+---
+
+## Mid-Turn Outbound Messaging (`send_message`)
+- [x] Implemented session-scoped `registerSendMessageTool` (`src/send-message-tool.ts`) bound to active `chatJid` with `<TimeAware>` stripping, 4,000-char chunking, and per-chunk active-epoch fencing
+- [x] Wired `send_message` into `AgentSessionManager` (`src/agent-session-manager.ts`) with dynamic per-session sender resolution (surviving cold `/session` warmups), `defaultSender` fallback in `src/index.ts`, progress bubble previews, and verbatim end-of-turn duplicate suppression
+- [x] Unit & regression suites (`tests/send-message-tool.test.ts`, `tests/regressions/send-message.regression.test.ts`), all gates green (53 files, 235 tests)

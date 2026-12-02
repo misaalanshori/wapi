@@ -12,7 +12,7 @@
    - [Addressing Gate & Session Gatekeeper](#2-addressing-gate--session-gatekeeper)
    - [Isolated Persistent SQLite Memory (`sqlite_storage`)](#3-isolated-persistent-sqlite-memory-sqlite_storage)
    - [Self-Scheduling & Cron Wake-Ups (`schedule`)](#4-self-scheduling--cron-wake-ups-schedule)
-   - [Multimodal Ingestion & Outbound File Delivery (`send_file`)](#5-multimodal-ingestion--outbound-file-delivery-send_file)
+   - [Multimodal Ingestion & Outbound Delivery (`send_file`, `send_message`)](#5-multimodal-ingestion--outbound-delivery-send_file-send_message)
    - [Contextual Awareness: Quoting, Replies & Ambient Buffer](#6-contextual-awareness-quoting-replies--ambient-buffer)
    - [Time Awareness (`pi-time-aware`)](#7-time-awareness-pi-time-aware)
    - [Intelligent 3-Tier Prompt Compaction](#8-intelligent-3-tier-prompt-compaction)
@@ -57,7 +57,7 @@ Most AI chat solutions rely on hosted, multi-tenant web interfaces, proprietary 
 │  │ (Baileys Web Client)  │         │ (DM vs Group / Mentions)│      │  (registry.sqlite) │  │
 │  └───────────────────────┘         └─────────────────────────┘      └─────────┬──────────┘  │
 │             ▲                                                                 │             │
-│             │ send_file / chunked replies                                     ▼             │
+│             │ send_file / send_message / chunked replies                      ▼             │
 │  ┌──────────┴────────────┐         ┌─────────────────────────┐      ┌────────────────────┐  │
 │  │   SchedulerEngine     │ <─────> │   AgentSessionManager   │ <──> │  Pi AgentSession   │  │
 │  │  (schedules.sqlite)   │         │ (FIFO Queues, Heartbeat)│      │ (LLM / Tool Loop)  │  │
@@ -65,10 +65,10 @@ Most AI chat solutions rely on hosted, multi-tenant web interfaces, proprietary 
 │                                                                               │             │
 │                                         ┌─────────────────────────────────────┴──────────┐  │
 │                                         ▼                                                ▼  │
-│                              ┌─────────────────────┐                          ┌──────────┴┐ │
-│                              │   sqlite_storage    │                          │ send_file │ │
-│                              │  (storage.sqlite)   │                          │ (Outbound)│ │
-│                              └─────────────────────┘                          └───────────┘ │
+│                              ┌─────────────────────┐                     ┌────────────────┐ │
+│                              │   sqlite_storage    │                     │   send_file    │ │
+│                              │  (storage.sqlite)   │                     │  send_message  │ │
+│                              └─────────────────────┘                     └────────────────┘ │
 └─────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -99,7 +99,7 @@ Sessions manage their own future execution via an in-process min-heap scheduler:
 - **Guaranteed Catch-Up:** Missed schedules during container downtime fire immediately upon resume.
 - Fired schedules awaken the assistant with the scheduled prompt and deliver the reply directly to the originating WhatsApp chat.
 
-### 5. Multimodal Ingestion & Outbound File Delivery (`send_file`)
+### 5. Multimodal Ingestion & Outbound Delivery (`send_file`, `send_message`)
 - **Images:** Ingests JPG, PNG, and WebP images (including view-once media) and feeds base64 image data to the multimodal LLM.
 - **Stickers:** Detects static and animated WhatsApp stickers (`stickerMessage`), persists `.webp` binaries, and attaches them for vision reasoning.
 - **Documents & PDFs:** Receives any file attachment (`documentMessage`), safely saves it to `sessions/<uuid>/media/<id>-<name>`, and informs the agent of the local file path.
@@ -108,6 +108,7 @@ Sessions manage their own future execution via an in-process min-heap scheduler:
   - `.png`, `.jpg`, `.webp`, `.gif` → Sent as native WhatsApp photos with optional captions.
   - `.mp3`, `.ogg`, `.wav`, `.m4a` → Sent as native WhatsApp audio.
   - `.pdf`, `.csv`, `.docx`, `.zip`, `.txt` → Sent as downloadable WhatsApp document attachments with custom file names.
+- **Outbound `send_message` Tool:** Session-scoped tool (`chatJid`-locked, epoch-fenced) allowing the agent to send standalone WhatsApp text messages mid-turn (e.g., immediate status updates or intermediate findings during multi-step tool loops), automatically stripping `<TimeAware>` tags, chunking messages >4,000 chars, and suppressing verbatim end-of-turn duplicates.
 
 ### 6. Contextual Awareness: Quoting, Replies & Ambient Buffer
 - **Reply/Quote Extraction:** When a user replies to a message, the assistant receives the quoted text and sender:
