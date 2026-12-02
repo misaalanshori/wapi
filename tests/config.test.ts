@@ -158,4 +158,35 @@ describe("loadConfig", () => {
     expect(zeroMsConfig.messageDebounceEnabled).toBe(false);
     expect(zeroMsConfig.messageDebounceMs).toBe(0);
   });
+
+  it("loads hook system config with defaults and env overrides", () => {
+    process.env.SECRET_WORD = "secret";
+    process.env.PROVIDER = "mock";
+    process.env.PROVIDER_API_KEY = "key";
+    process.env.PROVIDER_MODEL_ID = "model";
+    delete process.env.HOOK_PORT;
+    delete process.env.MAX_HOOKS_PER_SESSION;
+    delete process.env.MIN_HOOK_COOLDOWN_SECONDS;
+    delete process.env.DEFAULT_HOOK_TTL_SECONDS;
+
+    const defaults = loadConfig();
+    expect(defaults.hookPort).toBe(18790);
+    expect(defaults.maxHooksPerSession).toBe(25);
+    expect(defaults.minHookCooldownSeconds).toBe(15);
+    expect(defaults.defaultHookTtlSeconds).toBe(86400);
+
+    process.env.HOOK_PORT = "19000";
+    process.env.MAX_HOOKS_PER_SESSION = "10";
+    process.env.MIN_HOOK_COOLDOWN_SECONDS = "5";
+    process.env.DEFAULT_HOOK_TTL_SECONDS = "3600";
+
+    const overridden = loadConfig();
+    expect(overridden.hookPort).toBe(19000);
+    expect(overridden.maxHooksPerSession).toBe(10);
+    expect(overridden.minHookCooldownSeconds).toBe(5);
+    expect(overridden.defaultHookTtlSeconds).toBe(3600);
+
+    process.env.HOOK_PORT = "0";
+    expect(loadConfig().hookPort).toBe(0);
+  });
 });

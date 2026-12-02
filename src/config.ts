@@ -26,6 +26,10 @@ export interface AppConfig {
   progressMinSeconds: number;
   messageDebounceEnabled: boolean;
   messageDebounceMs: number;
+  hookPort: number;
+  maxHooksPerSession: number;
+  minHookCooldownSeconds: number;
+  defaultHookTtlSeconds: number;
   ollamaHost?: string;
   opendesignBaseUrl?: string;
   compaction: CompactionConfig;
@@ -86,6 +90,25 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     rawDebounceMs !== undefined && rawDebounceMs !== "" ? parseInt(rawDebounceMs, 10) : 2000;
   const messageDebounceMs = Number.isNaN(parsedDebounceMs) ? 2000 : Math.max(0, parsedDebounceMs);
   const messageDebounceEnabled = parsedDebounceEnabled && messageDebounceMs > 0;
+
+  const rawHookPort = env.HOOK_PORT?.trim();
+  const parsedHookPort = rawHookPort !== undefined && rawHookPort !== "" ? parseInt(rawHookPort, 10) : 18790;
+  const hookPort = Number.isNaN(parsedHookPort) || parsedHookPort < 0 ? 18790 : parsedHookPort;
+
+  const rawMaxHooks = env.MAX_HOOKS_PER_SESSION?.trim();
+  const parsedMaxHooks = rawMaxHooks ? parseInt(rawMaxHooks, 10) : 25;
+  const maxHooksPerSession = Number.isNaN(parsedMaxHooks) || parsedMaxHooks <= 0 ? 25 : parsedMaxHooks;
+
+  const rawMinCooldown = env.MIN_HOOK_COOLDOWN_SECONDS?.trim();
+  const parsedMinCooldown =
+    rawMinCooldown !== undefined && rawMinCooldown !== "" ? parseInt(rawMinCooldown, 10) : 15;
+  const minHookCooldownSeconds =
+    Number.isNaN(parsedMinCooldown) || parsedMinCooldown < 0 ? 15 : parsedMinCooldown;
+
+  const rawDefaultTtl = env.DEFAULT_HOOK_TTL_SECONDS?.trim();
+  const parsedDefaultTtl = rawDefaultTtl ? parseInt(rawDefaultTtl, 10) : 86400;
+  const defaultHookTtlSeconds =
+    Number.isNaN(parsedDefaultTtl) || parsedDefaultTtl <= 0 ? 86400 : parsedDefaultTtl;
   const rawOllamaHost = env.OLLAMA_HOST?.trim();
   const ollamaHost =
     env.OLLAMA_BASE_URL?.trim() ||
@@ -159,6 +182,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     progressMinSeconds,
     messageDebounceEnabled,
     messageDebounceMs,
+    hookPort,
+    maxHooksPerSession,
+    minHookCooldownSeconds,
+    defaultHookTtlSeconds,
     ollamaHost,
     opendesignBaseUrl,
     compaction,
