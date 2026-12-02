@@ -226,3 +226,8 @@
   - `src/index.ts`: Extracted `createInboundMessageHandler` to mark handled commands, steering instructions, and agent-forwarded messages as read while preserving complete silence (zero read receipts) on dropped or unaddressed messages.
   - Added tests in `tests/whatsapp-link.test.ts`, `tests/agent-manager.test.ts`, and `tests/read-receipts.test.ts`.
   - All gates green: `check:types`, `vitest run` (44 files, 194 tests), `build`.
+- Hardened WhatsApp auth persistence against transient `badSession` (500) disconnects:
+  - Annotated `docs/wa-assistant-srd.md` to supersede wiping `baileys-auth` on `badSession` (500), since Baileys maps uncoded `<stream:error>` and `<failure>` nodes to `500`.
+  - Updated `src/reconnect-policy.ts` to reconnect with exponential backoff on `badSession` (500) and reserve `WipeAndRepair` strictly for `loggedOut` (401).
+  - Updated `src/whatsapp-link.ts` disconnect logs to record `statusCode` explicitly.
+  - Added regression suite `tests/regressions/bad-session-reconnect.regression.test.ts`.
