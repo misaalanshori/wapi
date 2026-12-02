@@ -12,6 +12,7 @@
    - [Addressing Gate & Session Gatekeeper](#2-addressing-gate--session-gatekeeper)
    - [Isolated Persistent SQLite Memory (`sqlite_storage`)](#3-isolated-persistent-sqlite-memory-sqlite_storage)
    - [Self-Scheduling & Cron Wake-Ups (`schedule`)](#4-self-scheduling--cron-wake-ups-schedule)
+   - [Programmatic Self-Triggering Hooks (`hook`, `wapi-hook`)](#4b-programmatic-self-triggering-hooks-hook-wapi-hook)
    - [Multimodal Ingestion & Outbound Delivery (`send_file`, `send_message`)](#5-multimodal-ingestion--outbound-delivery-send_file-send_message)
    - [Contextual Awareness: Quoting, Replies & Ambient Buffer](#6-contextual-awareness-quoting-replies--ambient-buffer)
    - [Time Awareness (`pi-time-aware`)](#7-time-awareness-pi-time-aware)
@@ -98,6 +99,13 @@ Sessions manage their own future execution via an in-process min-heap scheduler:
 - **Recurring Cron:** Standard 5-field cron syntax (`cronExpr: "0 8 * * *"`), enforcing a >= 60-second minimum interval and max 25 schedules per session.
 - **Guaranteed Catch-Up:** Missed schedules during container downtime fire immediately upon resume.
 - Fired schedules awaken the assistant with the scheduled prompt and deliver the reply directly to the originating WhatsApp chat.
+
+### 4b. Programmatic Self-Triggering Hooks (`hook`, `wapi-hook`)
+Sessions can also create session-scoped loopback webhooks (`127.0.0.1:18790`, persisted per session in `hooks.sqlite`) so long-running scripts in any language can wake the assistant when done instead of blocking a turn with sleep/polling loops:
+- **Two Lifecycle Modes:** `"once"` (default, auto-consumes atomically on first `POST`) and `"persistent"` (reusable watcher with `cooldownSeconds` / `maxFires` limits).
+- **Dead-Man Timeouts (`notifyOnTimeout`):** Optionally wakes the assistant if a hook's TTL expires with 0 triggers (e.g., if a background job hangs or is killed silently).
+- **Language-Agnostic & Crash-Safe CLI:** Any tool (`curl`, Python `urllib`/`requests`, Node `fetch`, etc.) can `POST /hooks/hk_<token>`, and `/usr/local/bin/wapi-hook run <url> -- <command>` cleanly detaches jobs and reports exit code, duration, log path, and output tail on both success and failure.
+- **Session Routing & Pause Catch-Up:** Resolves active chat targets dynamically across `/init-session` migrations and queues events while paused for `(catch-up)` delivery on resume.
 
 ### 5. Multimodal Ingestion & Outbound Delivery (`send_file`, `send_message`)
 - **Images:** Ingests JPG, PNG, and WebP images (including view-once media) and feeds base64 image data to the multimodal LLM.

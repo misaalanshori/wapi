@@ -17,6 +17,7 @@ This document catalogs every explicit and implicit state machine in WAPI, define
 | **SM-7** | Ambient Group Chatter Buffer | Implicit | [chat-history-buffer.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/chat-history-buffer.ts), [index.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/index.ts) |
 | **SM-8** | Group Metadata Cache | Implicit | [index.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/index.ts), [whatsapp-link.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/whatsapp-link.ts) |
 | **SM-9** | Inbound Message Debouncing & Coalescing | Implicit | [message-debouncer.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/message-debouncer.ts), [index.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/index.ts) |
+| **SM-10** | Programmatic Self-Triggering Hooks | Explicit (SQLite) + Implicit (Loopback HTTP & Timer) | [hook-engine.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/hook-engine.ts), [hooks-db.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/hooks-db.ts) |
 
 ---
 
@@ -259,6 +260,46 @@ stateDiagram-v2
 | `DebounceWindowArmed` | Chat migrated (`chatJid` changed) | New `chatJid !== batch.chatJid` | Reset -> new batch | Cancels stale batch before creating new batch |
 | `AwaitingMediaSlots` / `DebounceWindowArmed` | `/deinit-session` / `cancel*()` | — | `Idle` | Clears timer, deletes batch |
 | `DebounceWindowArmed` | Debounce / `maxWaitMs` timer fires | Zero `"pending"` slots | `Flushing` -> `Idle` | Removes batch, invokes `onFlush(combinedPrompt, images, messageKeys)` |
+
+---
+
+## SM-10: Programmatic Self-Triggering Hooks (`HookEngine`)
+
+### State Carrier
+- SQLite (`DATA_DIR/sessions/<uuid>/hooks.sqlite`):
+  - `hooks(id, label, mode IN ('once','persistent'), prompt, created_at, expires_at, last_fired_at, cooldown_seconds, max_fires, fire_count, notify_on_timeout, status IN ('active','consumed','cancelled','expired'))`
+  - `pending_hook_events(id, hook_id, reason IN ('triggered','timeout'), prompt_text, created_at, delivered_at)`
+- `HookEngine` RAM: `tokenIndex`, `inFlightTriggers`, `expiryTimer`, loopback `http.Server` (`127.0.0.1`), `isStopped`, `isSweeping`, `needsResweep`.
+
+### States
+- **Per Hook Token:** `Active`, `Consumed` (`once` first fire or `persistent` `fire_count >= max_fires`), `Cancelled`, `Expired`.
+- **Per Paused-Session Event:** `PendingCatchUp` (`delivered_at IS NULL`) -> `Delivered`.
+
+### Invariants
+1. **Session isolation:** Hook tokens resolve dynamically via `tokenIndex -> sessionId -> registry.findById(sessionId)` so cross-chat migrations automatically route triggers to the live chat.
+2. **Once mutual exclusion:** Concurrent HTTP `POST` requests against the same token are serialized via `inFlightTriggers` and atomic SQLite `recordFire` (`WHERE status = 'active'`); a `once` hook fires at most once (`202` -> `410`/`409`).
+3. **Cooldown & quota guardrails:** `persistent` hooks reject premature triggers with `429 Retry-After` when `now - lastFiredAt < cooldownSeconds * 1000`; active hooks per session are bounded by `MAX_HOOKS_PER_SESSION`.
+4. **Paused silence & catch-up:** Triggers or dead-man timeouts arriving while a session is `paused` enqueue into `pending_hook_events` and deliver with `(catch-up)` upon `catchUpSession()` after `/init-session` resume.
+5. **Shutdown finality:** `stop()` sets `isStopped = true`, clears `expiryTimer` (clamped <= `2^31 - 1` ms), closes the loopback server, and prevents post-stop timeout dispatches.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active : "createHook()"
+    Active --> Consumed : "POST /hooks/<token> (mode === 'once' or fire_count >= max_fires)"
+    Active --> Active : "POST /hooks/<token> (mode === 'persistent', fire_count < max_fires)"
+    Active --> Cancelled : "cancelHook()"
+    Active --> Expired : "sweepExpired() -> expires_at <= now (fires timeout if notify_on_timeout && fire_count === 0)"
+```
+
+### Transition Table
+| Current State | Event / Trigger | Guard | Next State | Side Effects |
+|---|---|---|---|---|
+| `Idle` | `createHook(sessionId, ...)` | Active count `< maxHooksPerSession`, valid TTL/cooldown | `Active` | Generates `hk_*` token, writes SQLite, updates `tokenIndex`, arms `expiryTimer` |
+| `Active` | `POST /hooks/<token>` | Not in-flight, not expired, outside cooldown | `Consumed` or `Active` | Records fire atomically; if session `active` fires `onFire`, else enqueues `pending_hook_events` |
+| `Active` | `POST /hooks/<token>` (`persistent`) | Elapsed `< cooldownSeconds` | `Active` | Responds `429 Too Many Requests` + `Retry-After` |
+| `Active` | `cancelHook(sessionId, hookId)` | `status === 'active'` | `Cancelled` | Removes from `tokenIndex`, updates `expiryTimer` |
+| `Active` | `sweepExpired()` (`expires_at <= now`) | `!isStopped` | `Expired` | Marks `expired`; if `notify_on_timeout && fire_count === 0`, fires or queues timeout alert |
+| `Consumed` / `Cancelled` / `Expired` | `POST /hooks/<token>` | — | Unchanged | Responds `410 Gone` |
 
 ---
 
