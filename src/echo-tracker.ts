@@ -1,5 +1,6 @@
 export class EchoTracker {
   private readonly ids = new Set<string>();
+  private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly ttlMs: number;
 
   constructor(ttlMs: number = 120_000) {
@@ -8,10 +9,17 @@ export class EchoTracker {
 
   track(id: string): void {
     if (!id) return;
+    const prev = this.timers.get(id);
+    if (prev) {
+      clearTimeout(prev);
+    }
     this.ids.add(id);
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      this.timers.delete(id);
       this.ids.delete(id);
-    }, this.ttlMs).unref?.();
+    }, this.ttlMs);
+    timer.unref?.();
+    this.timers.set(id, timer);
   }
 
   isSelfEcho(id: string | null | undefined): boolean {
@@ -20,6 +28,10 @@ export class EchoTracker {
   }
 
   clear(): void {
+    for (const timer of this.timers.values()) {
+      clearTimeout(timer);
+    }
+    this.timers.clear();
     this.ids.clear();
   }
 }

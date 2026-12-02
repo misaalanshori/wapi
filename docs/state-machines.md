@@ -253,12 +253,12 @@ stateDiagram-v2
 ### Issue 3 (P1): `WhatsAppLink` Reconnect Deadlock, `stop()`/`start()` Race, & `EchoTracker` Timer Collision
 - **Defect 3.1 — Permanent reconnect deadlock when `start()` fails during retry:**
   - *Evidence:* [whatsapp-link.ts:328-349](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/whatsapp-link.ts#L328-L349)
-  - *Reachability:* When `scheduleReconnect` invokes `this.start().catch(...)`, a rejection in `useMultiFileAuthState` / `makeWASocket` is swallowed without scheduling another retry, leaving `socket === null && reconnectTimeout === null && !isStopping`.
-  - *Status:* Open
+  - *Reachability:* When `scheduleReconnect` invoked `this.start().catch(...)`, a rejection in `useMultiFileAuthState` / `makeWASocket` was swallowed without scheduling another retry, leaving `socket === null && reconnectTimeout === null && !isStopping`.
+  - *Status:* **Fixed** — `scheduleReconnect` catches `start()` rejections, increments `retryCount`, and schedules the next retry via `getDisconnectAction`; verified in [whatsapp-link-state-machine.regression.test.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/tests/regressions/whatsapp-link-state-machine.regression.test.ts).
 - **Defect 3.2 — `stop()` vs `start()` zombie socket & unfenced stale socket events:**
   - *Evidence:* [whatsapp-link.ts:177-264, 510-535](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/whatsapp-link.ts#L177-L203)
-  - *Reachability:* `stop()` called while `start()` awaits `fetchLatestBaileysVersion` / `useMultiFileAuthState` lets `start()` attach a live `WASocket` after `stop()` returned; `connection.update` also processes late `close` events from superseded sockets. In `EchoTracker` ([echo-tracker.ts:9-24](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/echo-tracker.ts#L9-L24)), re-tracking an ID does not cancel the earlier timer.
-  - *Status:* Open
+  - *Reachability:* `stop()` called while `start()` awaited `fetchLatestBaileysVersion` / `useMultiFileAuthState` let `start()` attach a live `WASocket` after `stop()` returned; `connection.update` also processed late `close` events from superseded sockets. In `EchoTracker` ([echo-tracker.ts:9-24](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/echo-tracker.ts#L9-L24)), re-tracking an ID did not cancel the earlier timer.
+  - *Status:* **Fixed** — added `startGeneration` + `isStopping` checkpoints across `start()`, detached superseded sockets in `start()`/`attachSocketEvents()`/`stop()`, fenced `creds.update`/`connection.update`/`messages.upsert` on `this.socket === sock`, and tracked/cleared per-ID timers in `EchoTracker`; verified in [whatsapp-link-state-machine.regression.test.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/tests/regressions/whatsapp-link-state-machine.regression.test.ts).
 
 ### Issue 4 (P2): Progress Bubble Race & `/steer` TOCTOU Window
 - **Defect 4.1 — Concurrent `flushProgress()` duplicate bubbles & `finally` race:**
