@@ -102,6 +102,7 @@ export class WhatsAppLink {
   private socket: WASocket | null = null;
   private retryCount = 0;
   private isStopping = false;
+  private startGeneration = 0;
   private reconnectTimeout: NodeJS.Timeout | null = null;
   private httpServer: http.Server | null = null;
   private currentQrText: string | null = null;
@@ -174,15 +175,36 @@ export class WhatsAppLink {
     }
   }
 
+  private detachSocket(sock: WASocket | null): void {
+    if (!sock) return;
+    try {
+      (sock.ev as any)?.removeAllListeners?.();
+      sock.end?.(undefined);
+    } catch {
+      // ignore on detach
+    }
+  }
+
   async start(): Promise<void> {
+    const gen = ++this.startGeneration;
     this.isStopping = false;
+
+    if (this.socket) {
+      const prev = this.socket;
+      this.socket = null;
+      this.detachSocket(prev);
+    }
+
     await fs.mkdir(this.authDir, { recursive: true });
+    if (this.isStopping || gen !== this.startGeneration) return;
 
     const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
+    if (this.isStopping || gen !== this.startGeneration) return;
 
     const { version } = await fetchLatestBaileysVersion().catch(() => ({
       version: undefined,
     }));
+    if (this.isStopping || gen !== this.startGeneration) return;
 
     const sock = makeWASocket({
       version,
@@ -198,14 +220,24 @@ export class WhatsAppLink {
       printQRInTerminal: false,
     });
 
-    this.socket = sock;
+    if (this.isStopping || gen !== this.startGeneration) {
+      this.detachSocket(sock);
+      return;
+    }
+
     this.attachSocketEvents(sock, saveCreds);
   }
 
   attachSocketEvents(sock: WASocket, saveCreds?: () => Promise<void>): void {
+    if (this.socket && this.socket !== sock) {
+      const prev = this.socket;
+      this.socket = null;
+      this.detachSocket(prev);
+    }
     this.socket = sock;
 
     sock.ev.on("creds.update", async () => {
+      if (this.socket !== sock) return;
       if (saveCreds) {
         try {
           await saveCreds();
@@ -216,6 +248,7 @@ export class WhatsAppLink {
     });
 
     sock.ev.on("connection.update", async (update: Partial<ConnectionState>) => {
+      if (this.socket !== sock) return;
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
@@ -264,6 +297,7 @@ export class WhatsAppLink {
     });
 
     sock.ev.on("messages.upsert", async (upsert: { type: string; messages: any[] }) => {
+      if (this.socket !== sock) return;
       if (this.onHistoryMessages && Array.isArray(upsert.messages) && upsert.messages.length > 0) {
         try {
           await this.onHistoryMessages(upsert.messages);
@@ -333,18 +367,31 @@ export class WhatsAppLink {
       this.reconnectTimeout = null;
     }
 
+    const attemptStart = async () => {
+      if (this.isStopping) return;
+      try {
+        await this.start();
+      } catch (err) {
+        this.logger.error(
+          { err, retryCount: this.retryCount },
+          "Error during reconnect start; scheduling next retry"
+        );
+        if (!this.isStopping) {
+          this.retryCount++;
+          const next = getDisconnectAction(err as any, this.retryCount);
+          await this.scheduleReconnect(Math.max(1000, next.backoffMs));
+        }
+      }
+    };
+
     if (backoffMs <= 0) {
-      await this.start().catch((err) => {
-        this.logger.error({ err }, "Error during immediate reconnect");
-      });
+      await attemptStart();
       return;
     }
 
-    this.reconnectTimeout = setTimeout(async () => {
+    this.reconnectTimeout = setTimeout(() => {
       this.reconnectTimeout = null;
-      await this.start().catch((err) => {
-        this.logger.error({ err }, "Error during scheduled reconnect");
-      });
+      void attemptStart();
     }, backoffMs);
   }
 
@@ -508,7 +555,9 @@ export class WhatsAppLink {
   }
 
   async stop(): Promise<void> {
+    this.startGeneration++;
     this.isStopping = true;
+    this.currentQrText = null;
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
@@ -524,13 +573,9 @@ export class WhatsAppLink {
     }
 
     if (this.socket) {
-      try {
-        (this.socket.ev as any).removeAllListeners?.();
-        this.socket.end(undefined);
-      } catch {
-        // ignore on stop
-      }
+      const current = this.socket;
       this.socket = null;
+      this.detachSocket(current);
     }
   }
 }
