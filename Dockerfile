@@ -30,8 +30,10 @@ RUN pip3 install --no-cache-dir --break-system-packages \
 RUN python3 -m playwright install --with-deps chromium \
   && chmod -R 777 /ms-playwright
 
-# 4. Global Node packages
-RUN npm install -g --force playwright ws axios cheerio
+# 4. Global Node packages & Node Playwright Chromium
+RUN npm install -g --force playwright ws axios cheerio \
+  && playwright install --with-deps chromium \
+  && chmod -R 777 /ms-playwright
 
 WORKDIR /app
 COPY package.json package-lock.json ./
