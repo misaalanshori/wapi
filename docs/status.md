@@ -236,3 +236,11 @@
 - [x] Updated `src/reconnect-policy.ts` so `badSession` (500) reconnects with backoff while only `loggedOut` (401) triggers `WipeAndRepair`
 - [x] Regression test suite (`tests/regressions/bad-session-reconnect.regression.test.ts`), all gates green
 - [x] Installed matching Chromium browser (`playwright install --with-deps chromium`) for global Node Playwright in `Dockerfile`, verified both Python (`153.0.8010.12`) and Node (`159.0.8154.6`) launch inside container
+
+---
+
+## WhatsApp Chat History Archive & Search (`chat_history`)
+- [x] Implemented `ChatHistoryStore` (`src/chat-history-store.ts`) backed by SQLite FTS5 (`DATA_DIR/wa-history.sqlite`) with strict per-`chatJid` isolation
+- [x] Implemented `registerChatHistoryTool` (`src/chat-history-tool.ts`) exposing `search`, `range`, `around`, and `backfill` actions with timezone-aware parsing and 8000-char output cap
+- [x] Wired `messages.upsert` (`notify`/`append`), `messaging-history.set`, and `fetchMessageHistory` in `WhatsAppLink`, `AgentSessionManager`, and `src/index.ts`
+- [x] Unit tests (`tests/chat-history-store.test.ts`, `tests/chat-history-tool.test.ts`, `tests/whatsapp-link.test.ts`, `tests/agent-manager.test.ts`), all gates green (47 files, 207 tests)
