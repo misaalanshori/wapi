@@ -217,3 +217,12 @@
     3. URL normalization: `normalizeOllamaUrl()` now cleanly formats any host string, protocol, or port generically without hardcoding specific hostnames.
     4. Host environment collision: On Windows machines running Ollama server, `OLLAMA_HOST=0.0.0.0` is set in the system environment, causing Docker Compose to override `.env`'s `OLLAMA_HOST` with `0.0.0.0` (unreachable inside containers). Added `OLLAMA_BASE_URL` override support and automatic container loopback translation to `host.docker.internal`.
   - All 43 test files, 185/185 tests passing. Tree clean.
+
+## 2026-12-02 — Dependency Upgrades & Read Receipt Handler
+- Bumped all outdated npm dependencies (`@earendil-works/pi-coding-agent` `^1.7.0`, `@whiskeysockets/baileys` `^7.0.0`, `better-sqlite3` `^13.2.0`, `cron-parser` `^5.10.7`, `pino` `^10.4.0`, `pino-pretty` `^13.2.0`, `@types/node` `^26.6.11`, `vitest` `^5.1.2`).
+- Implemented read receipt handling via TDD:
+  - `src/whatsapp-link.ts`: Added `WhatsAppLink.markAsRead(keys)` calling Baileys `sock.readMessages`, filtering out `fromMe` and malformed keys, and swallowing transient errors non-fatally.
+  - `src/agent-session-manager.ts`: Added `WaLinkTransport.markAsRead` and `messageKey` delivery so FIFO-queued messages are marked as read right when the agent begins executing their turn (and on active `/steer`).
+  - `src/index.ts`: Extracted `createInboundMessageHandler` to mark handled commands, steering instructions, and agent-forwarded messages as read while preserving complete silence (zero read receipts) on dropped or unaddressed messages.
+  - Added tests in `tests/whatsapp-link.test.ts`, `tests/agent-manager.test.ts`, and `tests/read-receipts.test.ts`.
+  - All gates green: `check:types`, `vitest run` (44 files, 194 tests), `build`.

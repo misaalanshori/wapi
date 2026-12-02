@@ -220,3 +220,11 @@
 - [x] Implemented generic `normalizeOllamaUrl` parsing any host, protocol, or port dynamically without hardcoding
 - [x] Added `OLLAMA_BASE_URL` override support preventing Windows host `OLLAMA_HOST=0.0.0.0` environment variable from hijacking Docker container networking
 - [x] Regression test suite (`tests/regressions/providers-opendesign-ollama.regression.test.ts`), all gates green
+
+---
+
+## Read Receipt Handling
+- [x] Implemented `WhatsAppLink.markAsRead` wrapping Baileys `readMessages` with `fromMe` and invalid-key filtering
+- [x] Wired read receipts into `AgentSessionManager` (`deliverMessage` at turn start in FIFO order, `steerSession` on active steer)
+- [x] Extracted `createInboundMessageHandler` in `src/index.ts` preserving stealth silence on unaddressed/dropped messages while marking handled commands and agent-read messages as read
+- [x] Unit and routing tests (`tests/whatsapp-link.test.ts`, `tests/agent-manager.test.ts`, `tests/read-receipts.test.ts`), all gates green (44 files, 194 tests)
