@@ -235,14 +235,16 @@ export class WhatsAppLink {
         if (this.isStopping) return;
 
         const decision = getDisconnectAction(lastDisconnect?.error, this.retryCount);
+        const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
         this.logger.warn(
-          { error: lastDisconnect?.error, decision, retryCount: this.retryCount },
+          { statusCode, error: lastDisconnect?.error, decision, retryCount: this.retryCount },
           "WhatsApp connection closed"
         );
 
         if (decision.action === DisconnectAction.WipeAndRepair) {
           this.logger.error(
-            "Logged out or session corrupted. Wiping auth credentials to re-pair."
+            { statusCode },
+            "WhatsApp logged out (401). Wiping auth credentials to re-pair."
           );
           try {
             await fs.rm(this.authDir, { recursive: true, force: true });

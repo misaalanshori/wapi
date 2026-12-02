@@ -36,10 +36,12 @@ describe("getDisconnectAction", () => {
     expect(result.action).toBe(DisconnectAction.WipeAndRepair);
   });
 
-  it("wipes auth and returns Logout for badSession (500)", () => {
+  it("reconnects with backoff for badSession (500) instead of wiping auth", () => {
     const error = makeBoom(DisconnectReason.badSession);
-    const result = getDisconnectAction(error);
-    expect(result.action).toBe(DisconnectAction.WipeAndRepair);
+    const result = getDisconnectAction(error, 1);
+    expect(result.action).toBe(DisconnectAction.Reconnect);
+    expect(result.backoffMs).toBeGreaterThan(0);
+    expect(result.backoffMs).toBeLessThanOrEqual(30000);
   });
 
   it("defaults to reconnect with backoff for unexpected errors", () => {
