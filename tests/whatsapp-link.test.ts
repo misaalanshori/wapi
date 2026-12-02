@@ -20,6 +20,7 @@ describe("WhatsAppLink message handling", () => {
       user: { id: "1234567890:1@s.whatsapp.net" },
       sendMessage: vi.fn().mockResolvedValue({}),
       sendPresenceUpdate: vi.fn().mockResolvedValue({}),
+      readMessages: vi.fn().mockResolvedValue(undefined),
     };
   });
 
@@ -313,5 +314,74 @@ describe("WhatsAppLink message handling", () => {
       { messageId: editId }
     );
     expect(echoTracker.isSelfEcho(editId)).toBe(true);
+  });
+
+  it("marks valid incoming messages as read via sock.readMessages", async () => {
+    const link = new WhatsAppLink({
+      authDir: "./test-auth",
+      echoTracker,
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+    });
+
+    link.attachSocketEvents(mockSocket);
+
+    const dmKey = { remoteJid: "user-1@s.whatsapp.net", id: "msg-in-1", fromMe: false };
+    await link.markAsRead(dmKey);
+
+    expect(mockSocket.readMessages).toHaveBeenCalledTimes(1);
+    expect(mockSocket.readMessages).toHaveBeenCalledWith([dmKey]);
+  });
+
+  it("filters out fromMe and invalid keys when calling markAsRead", async () => {
+    const link = new WhatsAppLink({
+      authDir: "./test-auth",
+      echoTracker,
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+    });
+
+    link.attachSocketEvents(mockSocket);
+
+    const validGroupKey = {
+      remoteJid: "group-1@g.us",
+      id: "msg-in-2",
+      participant: "111222333@lid",
+      fromMe: false,
+    };
+
+    await link.markAsRead([
+      { remoteJid: "user-1@s.whatsapp.net", id: "self-1", fromMe: true },
+      { remoteJid: "user-1@s.whatsapp.net", fromMe: false },
+      validGroupKey,
+    ]);
+
+    expect(mockSocket.readMessages).toHaveBeenCalledTimes(1);
+    expect(mockSocket.readMessages).toHaveBeenCalledWith([validGroupKey]);
+
+    mockSocket.readMessages.mockClear();
+    await link.markAsRead({ remoteJid: "user-1@s.whatsapp.net", id: "self-2", fromMe: true });
+    expect(mockSocket.readMessages).not.toHaveBeenCalled();
+  });
+
+  it("no-ops safely in markAsRead when disconnected or when readMessages fails", async () => {
+    const link = new WhatsAppLink({
+      authDir: "./test-auth",
+      echoTracker,
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+    });
+
+    // Disconnected socket -> should not throw
+    await expect(
+      link.markAsRead({ remoteJid: "user-1@s.whatsapp.net", id: "msg-1", fromMe: false })
+    ).resolves.toBeUndefined();
+
+    // Rejecting socket -> should swallow non-fatally
+    mockSocket.readMessages.mockRejectedValueOnce(new Error("network timeout"));
+    link.attachSocketEvents(mockSocket);
+    await expect(
+      link.markAsRead({ remoteJid: "user-1@s.whatsapp.net", id: "msg-2", fromMe: false })
+    ).resolves.toBeUndefined();
   });
 });
