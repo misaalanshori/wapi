@@ -21,6 +21,7 @@ describe("WhatsAppLink message handling", () => {
       sendMessage: vi.fn().mockResolvedValue({}),
       sendPresenceUpdate: vi.fn().mockResolvedValue({}),
       readMessages: vi.fn().mockResolvedValue(undefined),
+      fetchMessageHistory: vi.fn().mockResolvedValue("hist-req-1"),
     };
   });
 
@@ -383,5 +384,38 @@ describe("WhatsAppLink message handling", () => {
     await expect(
       link.markAsRead({ remoteJid: "user-1@s.whatsapp.net", id: "msg-2", fromMe: false })
     ).resolves.toBeUndefined();
+  });
+
+  it("forwards upsert (notify/append) and messaging-history.set to onHistoryMessages and supports fetchMessageHistory", async () => {
+    const historyBatches: any[] = [];
+    const link = new WhatsAppLink({
+      authDir: "./test-auth",
+      echoTracker,
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+      onHistoryMessages: (msgs) => {
+        historyBatches.push(...msgs);
+      },
+    });
+
+    link.attachSocketEvents(mockSocket);
+
+    events.emit("messages.upsert", {
+      type: "append",
+      messages: [{ key: { remoteJid: "c1@s.whatsapp.net", id: "app-1", fromMe: true }, message: { conversation: "hi" } }],
+    });
+    events.emit("messaging-history.set", {
+      chats: [],
+      contacts: [],
+      messages: [{ key: { remoteJid: "c1@s.whatsapp.net", id: "sync-1", fromMe: false }, message: { conversation: "old" } }],
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(historyBatches.map((m) => m.key.id)).toEqual(["app-1", "sync-1"]);
+
+    const anchorKey = { remoteJid: "c1@s.whatsapp.net", id: "sync-1", fromMe: false };
+    const reqId = await link.fetchMessageHistory(50, anchorKey, 1700000000000);
+    expect(reqId).toBe("hist-req-1");
+    expect(mockSocket.fetchMessageHistory).toHaveBeenCalledWith(50, anchorKey, 1700000000000);
   });
 });

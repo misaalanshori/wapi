@@ -23,6 +23,7 @@ export interface WhatsAppLinkOptions {
   echoTracker: EchoTracker;
   logger: Logger;
   onMessage: (msg: ExtractedMessage, sock: WASocket) => Promise<void> | void;
+  onHistoryMessages?: (messages: proto.IWebMessageInfo[]) => Promise<void> | void;
   onReady?: () => void;
   onGroupUpdate?: (chatJid: string) => void;
   qrHttpPort?: number;
@@ -91,6 +92,7 @@ export class WhatsAppLink {
   private readonly echoTracker: EchoTracker;
   private readonly logger: Logger;
   private readonly onMessage: (msg: ExtractedMessage, sock: WASocket) => Promise<void> | void;
+  private readonly onHistoryMessages?: (messages: proto.IWebMessageInfo[]) => Promise<void> | void;
   private readonly onReady?: () => void;
   private readonly onGroupUpdate?: (chatJid: string) => void;
   private readonly qrHttpPort?: number;
@@ -109,6 +111,7 @@ export class WhatsAppLink {
     this.echoTracker = options.echoTracker;
     this.logger = options.logger;
     this.onMessage = options.onMessage;
+    this.onHistoryMessages = options.onHistoryMessages;
     this.onReady = options.onReady;
     this.onGroupUpdate = options.onGroupUpdate;
     this.qrHttpPort = options.qrHttpPort;
@@ -261,6 +264,14 @@ export class WhatsAppLink {
     });
 
     sock.ev.on("messages.upsert", async (upsert: { type: string; messages: any[] }) => {
+      if (this.onHistoryMessages && Array.isArray(upsert.messages) && upsert.messages.length > 0) {
+        try {
+          await this.onHistoryMessages(upsert.messages);
+        } catch (err) {
+          this.logger.debug({ err }, "Failed to archive upsert messages");
+        }
+      }
+
       if (upsert.type !== "notify") return;
 
       for (const rawMsg of upsert.messages) {
@@ -283,6 +294,16 @@ export class WhatsAppLink {
           await this.onMessage(info, sock);
         } catch (err) {
           this.logger.error({ err, rawMsg }, "Error processing inbound message");
+        }
+      }
+    });
+
+    sock.ev.on("messaging-history.set", async (data: { messages?: any[] }) => {
+      if (this.onHistoryMessages && Array.isArray(data?.messages) && data.messages.length > 0) {
+        try {
+          await this.onHistoryMessages(data.messages);
+        } catch (err) {
+          this.logger.debug({ err }, "Failed to archive history sync messages");
         }
       }
     });
@@ -473,6 +494,17 @@ export class WhatsAppLink {
     } catch (err) {
       this.logger.debug({ err, count: validKeys.length }, "Failed to send read receipt");
     }
+  }
+
+  async fetchMessageHistory(
+    count: number,
+    oldestMsgKey: proto.IMessageKey,
+    oldestMsgTimestampMs: number
+  ): Promise<string> {
+    if (!this.socket || typeof this.socket.fetchMessageHistory !== "function") {
+      throw new Error("Cannot fetch message history: WhatsApp socket is not connected");
+    }
+    return this.socket.fetchMessageHistory(count, oldestMsgKey, oldestMsgTimestampMs);
   }
 
   async stop(): Promise<void> {
