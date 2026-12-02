@@ -11,6 +11,8 @@ import type { WhatsAppLink } from "./whatsapp-link.js";
 import { registerSqliteStorageTool } from "./sqlite-storage.js";
 import { registerScheduleTool } from "./schedule-tool.js";
 import { registerSendFileTool, type SendFileSender } from "./send-file-tool.js";
+import { registerChatHistoryTool, type ChatHistoryFetcher } from "./chat-history-tool.js";
+import type { ChatHistoryStore } from "./chat-history-store.js";
 import type { SchedulerEngine } from "./scheduler-engine.js";
 
 import { chunkMessage } from "./message-chunker.js";
@@ -88,6 +90,9 @@ export function buildDefaultPreamble(
   lines.push(
     `To send a file, image, document (PDF, CSV, TXT, etc.), or audio back to the user, use the 'send_file' tool with the local file path.`
   );
+  lines.push(
+    `To look up past messages in this WhatsApp chat by keyword, time range, or surrounding context, use the 'chat_history' tool.`
+  );
   if (customSystemPrompt) {
     lines.push(`\n${customSystemPrompt}`);
   }
@@ -113,6 +118,8 @@ export interface AgentSessionManagerOptions {
   fallbackCheckIdleMinutes?: number;
   fallbackCheckIdleMs?: number;
   schedulerEngine?: SchedulerEngine;
+  chatHistoryStore?: ChatHistoryStore;
+  chatHistoryFetcher?: ChatHistoryFetcher;
   extensionFactories?: (sessionDir: string, sessionId: string) => any[];
   sessionFactory?: (options: any) => Promise<{ session: AgentSession; [key: string]: any }>;
   formatPreamble?: (infoOrJid: any, sessionId?: string) => string;
@@ -138,6 +145,8 @@ export class AgentSessionManager {
   private readonly lastTurnTimestampBySession = new Map<string, number>();
   private readonly compactionCoordinator?: CompactionCoordinator;
   private readonly schedulerEngine?: SchedulerEngine;
+  private readonly chatHistoryStore?: ChatHistoryStore;
+  private readonly chatHistoryFetcher?: ChatHistoryFetcher;
   private readonly extensionFactories?: (sessionDir: string, sessionId: string) => any[];
   private readonly sessionFactory: (options: any) => Promise<{ session: AgentSession; [key: string]: any }>;
   private readonly formatPreamble?: (infoOrJid: any, sessionId?: string) => string;
@@ -183,6 +192,8 @@ export class AgentSessionManager {
       });
     }
     this.schedulerEngine = options.schedulerEngine;
+    this.chatHistoryStore = options.chatHistoryStore;
+    this.chatHistoryFetcher = options.chatHistoryFetcher;
     this.extensionFactories = options.extensionFactories;
     this.sessionFactory = options.sessionFactory ?? createAgentSession;
     this.formatPreamble = options.formatPreamble;
@@ -285,6 +296,12 @@ export class AgentSessionManager {
       defaultFactories.push(registerSendFileTool(chatJid, sessionDir, effectiveSender));
     }
 
+    if (this.chatHistoryStore) {
+      defaultFactories.push(
+        registerChatHistoryTool(chatJid, this.chatHistoryStore, this.tz, this.chatHistoryFetcher)
+      );
+    }
+
     const customFactories = this.extensionFactories ? this.extensionFactories(sessionDir, sessionId) : [];
     const factories = [...defaultFactories, ...customFactories];
 
@@ -358,6 +375,7 @@ export class AgentSessionManager {
         "sqlite_storage",
         "schedule",
         "send_file",
+        ...(this.chatHistoryStore ? ["chat_history"] : []),
       ],
       sessionManager,
     });

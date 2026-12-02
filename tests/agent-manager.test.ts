@@ -739,4 +739,31 @@ describe("AgentSessionManager", () => {
     expect(steered).toBe(true);
     expect(mockSender.markAsRead).toHaveBeenCalledWith(steerKey);
   });
+
+  it("registers chat_history tool when chatHistoryStore is configured", async () => {
+    const { ChatHistoryStore } = await import("../src/chat-history-store.js");
+    const Database = (await import("better-sqlite3")).default;
+    const db = new Database(":memory:");
+    const store = new ChatHistoryStore(db);
+
+    try {
+      const manager = new AgentSessionManager({
+        dataDir: tmpDir,
+        sharedAgentDir: path.join(tmpDir, "agent-home"),
+        model: { id: "test", provider: "mock" } as any,
+        modelRuntime: {} as any,
+        chatHistoryStore: store,
+        sessionFactory: mockSessionFactory,
+      });
+
+      await manager.getOrCreateSession("sess-hist-tool", "chat@g.us");
+      expect(mockSessionFactory).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tools: expect.arrayContaining(["chat_history"]),
+        })
+      );
+    } finally {
+      store.close();
+    }
+  });
 });
