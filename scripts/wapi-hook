@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOOK_PORT_DEFAULT="${HOOK_PORT:-18790}"
+
+usage() {
+  cat <<'EOF'
+wapi-hook — Language-agnostic self-trigger helper for WAPI programmatic hooks
+
+Usage:
+  wapi-hook fire <hook-url-or-token> [payload] [--file <path>] [--stdin]
+      Trigger a hook immediately via HTTP POST to 127.0.0.1.
+
+  wapi-hook run <hook-url-or-token> [--log <path>] -- <command...>
+      Detach <command...> cleanly in the background (survives turn end) and
+      automatically POST exit code, duration, log path, and last log lines to
+      the hook URL whether the command succeeds OR crashes.
+
+Examples:
+  wapi-hook fire hk_0123... '{"status":"done","rows":42}'
+  wapi-hook run http://127.0.0.1:18790/hooks/hk_0123... -- python3 train.py
+  wapi-hook run hk_0123... --log ./hook-logs/build.log -- npm run build
+EOF
+}
+
+resolve_hook_url() {
+  local target="$1"
+  if [[ "$target" =~ ^https?:// ]]; then
+    printf '%s' "$target"
+  else
+    printf 'http://127.0.0.1:%s/hooks/%s' "$HOOK_PORT_DEFAULT" "$target"
+  fi
+}
+
+cmd_fire() {
+  if [[ $# -lt 1 ]]; then
+    echo "Error: missing <hook-url-or-token>" >&2
+    usage >&2
+    exit 2
+  fi
+
+  local target="$1"
+  shift
+  local url
+  url="$(resolve_hook_url "$target")"
+
+  local file_path=""
+  local use_stdin=0
+  local payload=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --file)
+        file_path="${2:-}"
+        shift 2
+        ;;
+      --stdin)
+        use_stdin=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        if [[ -z "$payload" ]]; then
+          payload="$1"
+        else
+          payload="${payload} $1"
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  if [[ -n "$file_path" ]]; then
+    payload="$(cat "$file_path")"
+  elif [[ "$use_stdin" -eq 1 ]]; then
+    payload="$(cat)"
+  fi
+
+  if [[ -z "$payload" ]]; then
+    curl -fsS -X POST "$url"
+    echo ""
+    return 0
+  fi
+
+  if command -v jq >/dev/null 2>&1 && printf '%s' "$payload" | jq -e . >/dev/null 2>&1; then
+    curl -fsS -X POST -H "Content-Type: application/json" --data-binary @- "$url" <<<"$payload"
+  else
+    curl -fsS -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary @- "$url" <<<"$payload"
+  fi
+  echo ""
+}
+
+cmd_run() {
+  if [[ $# -lt 2 ]]; then
+    echo "Error: missing arguments for run" >&2
+    usage >&2
+    exit 2
+  fi
+
+  local target="$1"
+  shift
+  local url
+  url="$(resolve_hook_url "$target")"
+
+  local log_path=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --log)
+        log_path="${2:-}"
+        shift 2
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  if [[ $# -eq 0 ]]; then
+    echo "Error: missing command after --" >&2
+    usage >&2
+    exit 2
+  fi
+
+  mkdir -p ./hook-logs
+  if [[ -z "$log_path" ]]; then
+    log_path="./hook-logs/hook-$(date +%Y%m%d-%H%M%S)-$$.log"
+  else
+    mkdir -p "$(dirname "$log_path")"
+  fi
+
+  # Build a properly quoted command string for bash execution inside nohup
+  local cmd_str=""
+  local arg
+  for arg in "$@"; do
+    printf -v cmd_str '%s %q' "$cmd_str" "$arg"
+  done
+  cmd_str="${cmd_str# }"
+
+  nohup bash -c '
+    set +e
+    hook_url="$1"
+    log_file="$2"
+    cmd_exec="$3"
+    start_ts=$(date +%s)
+    bash -lc "$cmd_exec" >"$log_file" 2>&1
+    rc=$?
+    end_ts=$(date +%s)
+    elapsed=$((end_ts - start_ts))
+    tail_out=$(tail -n 40 "$log_file" 2>/dev/null || true)
+    if command -v jq >/dev/null 2>&1; then
+      payload=$(jq -n \
+        --arg status "$([ "$rc" -eq 0 ] && echo ok || echo failed)" \
+        --argjson exitCode "$rc" \
+        --argjson durationSeconds "$elapsed" \
+        --arg logPath "$log_file" \
+        --arg command "$cmd_exec" \
+        --arg tail "$tail_out" \
+        "{status:\$status, exitCode:\$exitCode, durationSeconds:\$durationSeconds, logPath:\$logPath, command:\$command, tail:\$tail}")
+      printf '%s' "$payload" | curl -fsS -X POST -H "Content-Type: application/json" --data-binary @- "$hook_url" >/dev/null 2>&1 || true
+    else
+      curl -fsS -X POST -H "Content-Type: text/plain" -d "exitCode=$rc duration=${elapsed}s log=$log_file" "$hook_url" >/dev/null 2>&1 || true
+    fi
+  ' _ "$url" "$log_path" "$cmd_str" </dev/null >/dev/null 2>&1 &
+
+  local pid=$!
+  echo "Launched detached hook job (PID: $pid, log: $log_path, callback: $url)"
+}
+
+main() {
+  if [[ $# -eq 0 ]]; then
+    usage
+    exit 0
+  fi
+
+  case "$1" in
+    -h|--help|help)
+      usage
+      ;;
+    fire)
+      shift
+      cmd_fire "$@"
+      ;;
+    run)
+      shift
+      cmd_run "$@"
+      ;;
+    *)
+      echo "Unknown subcommand: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"
