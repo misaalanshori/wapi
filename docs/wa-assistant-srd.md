@@ -170,7 +170,7 @@ stateDiagram-v2
     ShowingQR --> ShowingQR: qr event fires again (~20s) — re-render
     ShowingQR --> Connecting: QR scanned
     Connecting --> Ready: connection = 'open'
-    Connecting --> ShowingQR: loggedOut or badSession
+    Connecting --> ShowingQR: loggedOut
     Ready --> Reconnecting: connection = 'close', not loggedOut
     Reconnecting --> Ready: reconnect succeeds
     Reconnecting --> ShowingQR: reconnect fails with loggedOut
@@ -187,7 +187,7 @@ The QR is rendered to stdout via `qrcode-terminal` on every `qr` value in `conne
 | `restartRequired` | 515 | Reconnect immediately, no backoff (this is Baileys' normal post-pairing restart signal). |
 | `connectionReplaced` | 440 | Another session took over (e.g., WhatsApp Web opened elsewhere with a conflicting session). Log loudly, back off longer (~60s) before retrying, since immediate retry can fight the other client. |
 | `loggedOut` | 401 | Do **not** reconnect. Wipe `baileys-auth/`, return to `ShowingQR`. Assistant Sessions and their data are *not* deleted — they simply have no live transport until re-paired. |
-| `badSession` | 500 | Treat like `loggedOut` (creds are corrupt) — wipe and re-pair. |
+| `badSession` | 500 | ~~Treat like `loggedOut` (creds are corrupt) — wipe and re-pair.~~ **Superseded (2026-12-02):** Reconnect with backoff. In Baileys, uncoded `<stream:error>` and `<failure>` frames default to `500` (`badSession`), so wiping auth on `500` destroys valid paired credentials on transient stream errors. |
 | everything else | — | Reconnect with backoff; log the reason for visibility. |
 
 **Message ingestion & self-echo suppression.** Every outbound `sock.sendMessage()` call is issued with an explicit `messageId` (via `generateMessageIDV2`), and that id is added to a short-lived `Set<string>` (evicted after a couple of minutes — long enough to cover the round-trip through WhatsApp's own multi-device sync, short enough not to leak memory). On every `messages.upsert` (type `notify`), the router:
