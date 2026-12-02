@@ -1,0 +1,104 @@
+import { Type } from "@sinclair/typebox";
+import { stripTimeAwareTags } from "pi-time-aware";
+import { chunkMessage } from "./message-chunker.js";
+
+export interface SendMessageSender {
+  sendMessage: (chatJid: string, text: string) => Promise<string>;
+}
+
+/**
+ * Registers the session-scoped `send_message` Pi tool, bound exclusively to `chatJid`.
+ * Enforces optional active-epoch checks before every chunk and invokes `onSent` only after
+ * all chunks are delivered so callers can suppress verbatim end-of-turn duplicates safely.
+ */
+export function registerSendMessageTool(
+  chatJid: string,
+  sender: SendMessageSender,
+  isActiveEpoch?: () => boolean,
+  onSent?: (cleanText: string) => void
+) {
+  return (pi: any) => {
+    pi.registerTool({
+      name: "send_message",
+      label: "Send Message to WhatsApp",
+      description:
+        "Send a standalone regular text message immediately to the active WhatsApp chat mid-turn " +
+        "(for example, a quick heads-up, status update, or intermediate result before continuing long work). " +
+        "Your final turn response is delivered automatically at the end of the turn, so do not repeat text you already sent with this tool.",
+      parameters: Type.Object({
+        text: Type.String({
+          description:
+            "The text message to send immediately to the active WhatsApp chat. Supports WhatsApp formatting and @phone mentions.",
+        }),
+      }),
+      execute: async (_toolCallId: string, params: { text: string }) => {
+        try {
+          const cleanText = stripTimeAwareTags(params.text ?? "");
+          if (!cleanText || cleanText.trim().length === 0) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: "Cannot send an empty message to WhatsApp." }],
+            };
+          }
+
+          if (isActiveEpoch && !isActiveEpoch()) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: "Session is no longer active for this chat; message was not sent.",
+                },
+              ],
+            };
+          }
+
+          const chunks = chunkMessage(cleanText, 4000);
+          const messageIds: string[] = [];
+
+          for (const chunk of chunks) {
+            if (isActiveEpoch && !isActiveEpoch()) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: "Session was paused or rebound mid-send; remaining chunks were not sent.",
+                  },
+                ],
+              };
+            }
+            const msgId = await sender.sendMessage(chatJid, chunk);
+            messageIds.push(msgId);
+          }
+
+          onSent?.(cleanText.trim());
+
+          const idSummary =
+            messageIds.length === 1
+              ? `ID: ${messageIds[0]}`
+              : `${messageIds.length} chunks, IDs: ${messageIds.join(", ")}`;
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Message successfully sent to WhatsApp (${idSummary})`,
+              },
+            ],
+          };
+        } catch (err: any) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `Failed to send message to WhatsApp: ${err?.message || String(err)}`,
+              },
+            ],
+          };
+        }
+      },
+    });
+  };
+}
