@@ -26,6 +26,16 @@ export interface ImageContent {
   mimeType: string;
 }
 
+export type WaLinkTransport =
+  | WhatsAppLink
+  | {
+      sendPresenceUpdate: (chatJid: string, presence: any) => Promise<any>;
+      sendMessage: (chatJid: string, text: string) => Promise<any>;
+      sendFile?: any;
+      editMessage?: (chatJid: string, targetKey: any, newText: string) => Promise<any>;
+      markAsRead?: (keys: any) => Promise<void>;
+    };
+
 export interface SessionPreambleInfo {
   chatJid: string;
   sessionId: string;
@@ -361,9 +371,10 @@ export class AgentSessionManager {
     sessionId: string,
     chatJid: string,
     text: string,
-    waLink: WhatsAppLink | { sendPresenceUpdate: (chatJid: string, presence: any) => Promise<any>; sendMessage: (chatJid: string, text: string) => Promise<any> },
+    waLink: WaLinkTransport,
     images?: ImageContent[],
-    preambleInfo?: Partial<SessionPreambleInfo>
+    preambleInfo?: Partial<SessionPreambleInfo>,
+    messageKey?: any
   ): Promise<string | null> {
     this.compactionCoordinator?.cancelTimer(sessionId);
     const previous = this.sessionQueues.get(sessionId) || Promise.resolve();
@@ -374,7 +385,15 @@ export class AgentSessionManager {
       } catch {
         // Ignore previous turn failure to avoid blocking subsequent turns
       }
-      return this._executeDeliverMessage(sessionId, chatJid, text, waLink, images, preambleInfo);
+      return this._executeDeliverMessage(
+        sessionId,
+        chatJid,
+        text,
+        waLink,
+        images,
+        preambleInfo,
+        messageKey
+      );
     })();
 
     this.sessionQueues.set(sessionId, currentTask);
@@ -392,10 +411,14 @@ export class AgentSessionManager {
     sessionId: string,
     chatJid: string,
     text: string,
-    waLink: WhatsAppLink | { sendPresenceUpdate: (chatJid: string, presence: any) => Promise<any>; sendMessage: (chatJid: string, text: string) => Promise<any>; sendFile?: any },
+    waLink: WaLinkTransport,
     images?: ImageContent[],
-    preambleInfo?: Partial<SessionPreambleInfo>
+    preambleInfo?: Partial<SessionPreambleInfo>,
+    messageKey?: any
   ): Promise<string | null> {
+    if (messageKey && typeof (waLink as any).markAsRead === "function") {
+      await (waLink as any).markAsRead(messageKey).catch(() => {});
+    }
     await waLink.sendPresenceUpdate(chatJid, "composing");
     let progressKey: { remoteJid: string; id: string; fromMe: boolean } | undefined;
     const progressSteps: string[] = [];
@@ -595,19 +618,18 @@ export class AgentSessionManager {
     sessionId: string,
     chatJid: string,
     text: string,
-    waLink:
-      | WhatsAppLink
-      | {
-          sendPresenceUpdate: (chatJid: string, presence: any) => Promise<any>;
-          sendMessage: (chatJid: string, text: string) => Promise<any>;
-        }
+    waLink: WaLinkTransport,
+    messageKey?: any
   ): Promise<boolean> {
     const session = this.liveSessions.get(sessionId);
     if (session && typeof (session as any).steer === "function" && (session as any).isStreaming) {
+      if (messageKey && typeof (waLink as any).markAsRead === "function") {
+        await (waLink as any).markAsRead(messageKey).catch(() => {});
+      }
       await (session as any).steer(text);
       return true;
     }
-    this.deliverMessage(sessionId, chatJid, text, waLink as any).catch(() => {});
+    this.deliverMessage(sessionId, chatJid, text, waLink, undefined, undefined, messageKey).catch(() => {});
     return false;
   }
 

@@ -641,4 +641,102 @@ describe("AgentSessionManager", () => {
     expect(mockSender.sendMessage).toHaveBeenCalledWith("chat@g.us", expect.stringContaining("Step 1"));
     expect(mockSender.editMessage).toHaveBeenCalled();
   });
+
+  it("marks each message as read when its turn begins executing in FIFO order", async () => {
+    const timeline: string[] = [];
+    let releaseFirstTurn!: () => void;
+    const firstTurnGate = new Promise<void>((resolve) => {
+      releaseFirstTurn = resolve;
+    });
+
+    let callNum = 0;
+    const sessionMock: any = {
+      prompt: vi.fn(async (text: string) => {
+        callNum++;
+        timeline.push(`prompt:${callNum}:${text}`);
+        if (callNum === 1) {
+          await firstTurnGate;
+        }
+      }),
+      getLastAssistantText: vi.fn(() => `Reply ${callNum}`),
+      dispose: vi.fn(),
+    };
+
+    const mockSender = {
+      sendPresenceUpdate: vi.fn(async (_jid: string, p: string) => {
+        timeline.push(`presence:${p}`);
+      }),
+      sendMessage: vi.fn().mockResolvedValue("out-1"),
+      markAsRead: vi.fn(async (key: any) => {
+        timeline.push(`read:${key.id}`);
+      }),
+    };
+
+    const manager = new AgentSessionManager({
+      dataDir: tmpDir,
+      sharedAgentDir: path.join(tmpDir, "agent-home"),
+      model: { id: "test", provider: "mock" } as any,
+      modelRuntime: {} as any,
+      sessionFactory: vi.fn().mockResolvedValue({ session: sessionMock }),
+    });
+
+    const key1 = { remoteJid: "chat@s.whatsapp.net", id: "in-1", fromMe: false };
+    const key2 = { remoteJid: "chat@s.whatsapp.net", id: "in-2", fromMe: false };
+
+    const p1 = manager.deliverMessage("sess-fifo", "chat@s.whatsapp.net", "first", mockSender, undefined, undefined, key1);
+    const p2 = manager.deliverMessage("sess-fifo", "chat@s.whatsapp.net", "second", mockSender, undefined, undefined, key2);
+
+    // Wait until turn 1 is blocked inside prompt
+    await vi.waitFor(() => {
+      expect(timeline).toContain("prompt:1:first");
+    });
+
+    // Turn 1 was marked as read before prompting, turn 2 is still queued and NOT yet marked as read
+    expect(timeline).toContain("read:in-1");
+    expect(timeline).not.toContain("read:in-2");
+
+    releaseFirstTurn();
+    await Promise.all([p1, p2]);
+
+    // Turn 2 is marked as read only after turn 1 completes
+    expect(timeline.indexOf("read:in-1")).toBeLessThan(timeline.indexOf("prompt:1:first"));
+    expect(timeline.indexOf("presence:paused")).toBeLessThan(timeline.indexOf("read:in-2"));
+    expect(timeline.indexOf("read:in-2")).toBeLessThan(timeline.indexOf("prompt:2:second"));
+  });
+
+  it("marks steering message as read when steering an active streaming turn", async () => {
+    const sessionMock: any = {
+      isStreaming: true,
+      steer: vi.fn().mockResolvedValue(undefined),
+      dispose: vi.fn(),
+    };
+
+    const mockSender = {
+      sendPresenceUpdate: vi.fn().mockResolvedValue(undefined),
+      sendMessage: vi.fn().mockResolvedValue("out-1"),
+      markAsRead: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const manager = new AgentSessionManager({
+      dataDir: tmpDir,
+      sharedAgentDir: path.join(tmpDir, "agent-home"),
+      model: { id: "test", provider: "mock" } as any,
+      modelRuntime: {} as any,
+      sessionFactory: vi.fn().mockResolvedValue({ session: sessionMock }),
+    });
+
+    await manager.getOrCreateSession("sess-steer-read", "chat@g.us");
+
+    const steerKey = { remoteJid: "chat@g.us", id: "steer-msg-1", fromMe: false };
+    const steered = await manager.steerSession(
+      "sess-steer-read",
+      "chat@g.us",
+      "wrap up now",
+      mockSender,
+      steerKey
+    );
+
+    expect(steered).toBe(true);
+    expect(mockSender.markAsRead).toHaveBeenCalledWith(steerKey);
+  });
 });
