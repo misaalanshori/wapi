@@ -11,6 +11,7 @@ import type { WhatsAppLink } from "./whatsapp-link.js";
 import { registerSqliteStorageTool } from "./sqlite-storage.js";
 import { registerScheduleTool } from "./schedule-tool.js";
 import { registerSendFileTool, type SendFileSender } from "./send-file-tool.js";
+import { registerSendMessageTool, type SendMessageSender } from "./send-message-tool.js";
 import { registerChatHistoryTool, type ChatHistoryFetcher } from "./chat-history-tool.js";
 import type { ChatHistoryStore } from "./chat-history-store.js";
 import type { SchedulerEngine } from "./scheduler-engine.js";
@@ -91,6 +92,9 @@ export function buildDefaultPreamble(
     `To send a file, image, document (PDF, CSV, TXT, etc.), or audio back to the user, use the 'send_file' tool with the local file path.`
   );
   lines.push(
+    `To send an immediate standalone text message to this chat mid-turn (for example, a heads-up or intermediate result before long work), use the 'send_message' tool. Your final assistant response at the end of a turn is delivered automatically, so do not repeat text already sent via 'send_message'.`
+  );
+  lines.push(
     `To look up past messages in this WhatsApp chat by keyword, time range, or surrounding context, use the 'chat_history' tool.`
   );
   if (customSystemPrompt) {
@@ -98,6 +102,8 @@ export function buildDefaultPreamble(
   }
   return lines.join("\n");
 }
+
+export type OutboundToolSender = Partial<SendFileSender & SendMessageSender>;
 
 export interface AgentSessionManagerOptions {
   dataDir: string;
@@ -107,7 +113,7 @@ export interface AgentSessionManagerOptions {
   thinkingLevel?: "off" | "low" | "medium" | "high";
   tz?: string;
   customSystemPrompt?: string;
-  defaultSender?: SendFileSender;
+  defaultSender?: OutboundToolSender;
   presenceHeartbeatMs?: number;
   progressMinSteps?: number;
   progressMinSeconds?: number;
@@ -133,7 +139,7 @@ export class AgentSessionManager {
   private readonly thinkingLevel: "off" | "low" | "medium" | "high";
   private readonly tz: string;
   private readonly customSystemPrompt?: string;
-  private readonly defaultSender?: SendFileSender;
+  private readonly defaultSender?: OutboundToolSender;
   private readonly presenceHeartbeatMs: number;
   private readonly progressMinSteps: number;
   private readonly progressMinSeconds: number;
@@ -154,6 +160,8 @@ export class AgentSessionManager {
   private readonly liveSessions = new Map<string, AgentSession>();
   private readonly sessionQueues = new Map<string, Promise<any>>();
   private readonly sessionChatJids = new Map<string, string>();
+  private readonly sessionSenders = new Map<string, OutboundToolSender>();
+  private readonly activeTurnSentTexts = new Map<string, Set<string>>();
   private readonly pendingCreations = new Map<string, Promise<AgentSession>>();
   private readonly sessionEpochs = new Map<string, number>();
 
@@ -251,8 +259,11 @@ export class AgentSessionManager {
     sessionId: string,
     chatJid: string,
     preambleInfo?: Partial<SessionPreambleInfo>,
-    sender?: SendFileSender
+    sender?: OutboundToolSender
   ): Promise<AgentSession> {
+    if (sender) {
+      this.sessionSenders.set(sessionId, sender);
+    }
     const existing = this.liveSessions.get(sessionId);
     if (existing) {
       if (this.sessionChatJids.get(sessionId) === chatJid) {
@@ -261,6 +272,11 @@ export class AgentSessionManager {
       // Chat binding changed (cross-chat resume/migration): dispose stale session before rebinding
       this.liveSessions.delete(sessionId);
       this.fallbackActiveSessions.delete(sessionId);
+      this.sessionSenders.delete(sessionId);
+      this.activeTurnSentTexts.delete(sessionId);
+      if (sender) {
+        this.sessionSenders.set(sessionId, sender);
+      }
       try {
         existing.dispose();
       } catch {
@@ -331,10 +347,41 @@ export class AgentSessionManager {
         defaultFactories.push(registerScheduleTool(sessionId, this.schedulerEngine));
       }
 
-      const effectiveSender = sender || this.defaultSender;
-      if (effectiveSender) {
-        defaultFactories.push(registerSendFileTool(chatJid, sessionDir, effectiveSender));
-      }
+      const resolveSender = (): OutboundToolSender | undefined =>
+        this.sessionSenders.get(sessionId) ?? sender ?? this.defaultSender;
+      const isSessionActive = () =>
+        this.getEpoch(sessionId) === startEpoch && this.sessionChatJids.get(sessionId) === chatJid;
+
+      defaultFactories.push(
+        registerSendFileTool(chatJid, sessionDir, {
+          sendFile: async (jid, payload) => {
+            if (!isSessionActive()) {
+              throw new Error("Session is no longer active for this chat");
+            }
+            const activeSender = resolveSender();
+            if (!activeSender || typeof activeSender.sendFile !== "function") {
+              throw new Error("WhatsApp file sender is not available");
+            }
+            return activeSender.sendFile(jid, payload);
+          },
+        }),
+        registerSendMessageTool(
+          chatJid,
+          {
+            sendMessage: async (jid, msgText) => {
+              const activeSender = resolveSender();
+              if (!activeSender || typeof activeSender.sendMessage !== "function") {
+                throw new Error("WhatsApp message sender is not available");
+              }
+              return activeSender.sendMessage(jid, msgText);
+            },
+          },
+          isSessionActive,
+          (sentText) => {
+            this.activeTurnSentTexts.get(sessionId)?.add(sentText);
+          }
+        )
+      );
 
       if (this.chatHistoryStore) {
         defaultFactories.push(
@@ -415,6 +462,7 @@ export class AgentSessionManager {
           "sqlite_storage",
           "schedule",
           "send_file",
+          "send_message",
           ...(this.chatHistoryStore ? ["chat_history"] : []),
         ],
         sessionManager,
@@ -502,6 +550,10 @@ export class AgentSessionManager {
     if (this.getEpoch(sessionId) !== enqueueEpoch) {
       return null;
     }
+    this.sessionSenders.set(sessionId, waLink as OutboundToolSender);
+    const sentMidTurnTexts = new Set<string>();
+    this.activeTurnSentTexts.set(sessionId, sentMidTurnTexts);
+
     if (messageKey && typeof (waLink as any).markAsRead === "function") {
       await (waLink as any).markAsRead(messageKey).catch(() => {});
     }
@@ -621,6 +673,11 @@ export class AgentSessionManager {
                   argPreview = `: ${tc.arguments.action}`;
                 } else if (tc.name === "send_file" && tc.arguments?.filePath) {
                   argPreview = `: ${path.basename(tc.arguments.filePath)}`;
+                } else if (tc.name === "send_message" && tc.arguments?.text) {
+                  const msgPreview = stripTimeAwareTags(String(tc.arguments.text))
+                    .trim()
+                    .replace(/\s+/g, " ");
+                  argPreview = `: "${msgPreview.slice(0, 40)}${msgPreview.length > 40 ? "..." : ""}"`;
                 }
                 progressSteps.push(`• 🛠 \`${tc.name}\`${argPreview}`);
               }
@@ -696,6 +753,12 @@ export class AgentSessionManager {
         await finalizeProgressBubble();
 
         const cleanReply = stripTimeAwareTags(reply);
+        if (cleanReply.trim().length === 0) {
+          return null;
+        }
+        if (sentMidTurnTexts.has(cleanReply.trim())) {
+          return reply;
+        }
         const chunks = chunkMessage(cleanReply, 4000);
         for (const chunk of chunks) {
           if (this.getEpoch(sessionId) !== enqueueEpoch) {
@@ -708,6 +771,9 @@ export class AgentSessionManager {
       return null;
     } finally {
       turnFinished = true;
+      if (this.activeTurnSentTexts.get(sessionId) === sentMidTurnTexts) {
+        this.activeTurnSentTexts.delete(sessionId);
+      }
       if (typeof unsubscribe === "function") {
         unsubscribe();
       }
@@ -851,6 +917,8 @@ export class AgentSessionManager {
     this.compactionCoordinator?.cancelTimer(sessionId);
     this.fallbackActiveSessions.delete(sessionId);
     this.sessionChatJids.delete(sessionId);
+    this.sessionSenders.delete(sessionId);
+    this.activeTurnSentTexts.delete(sessionId);
     const session = this.liveSessions.get(sessionId);
     if (session) {
       this.liveSessions.delete(sessionId);
@@ -875,5 +943,7 @@ export class AgentSessionManager {
     this.liveSessions.clear();
     this.fallbackActiveSessions.clear();
     this.sessionChatJids.clear();
+    this.sessionSenders.clear();
+    this.activeTurnSentTexts.clear();
   }
 }

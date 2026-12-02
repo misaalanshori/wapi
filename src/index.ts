@@ -403,6 +403,10 @@ export async function main() {
     ollamaHost: config.ollamaHost,
     opendesignBaseUrl: config.opendesignBaseUrl,
     schedulerEngine: scheduler,
+    defaultSender: {
+      sendFile: (jid, payload) => waLink.sendFile(jid, payload),
+      sendMessage: (jid, text) => waLink.sendMessage(jid, text),
+    },
     chatHistoryStore,
     chatHistoryFetcher: {
       fetchMessageHistory: (count, oldestMsgKey, oldestMsgTimestampMs) =>
