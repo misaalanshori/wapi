@@ -5,6 +5,7 @@ import makeWASocket, {
   generateMessageIDV2,
   jidNormalizedUser,
   DisconnectReason,
+  type proto,
   type WASocket,
   type ConnectionState,
 } from "@whiskeysockets/baileys";
@@ -454,6 +455,21 @@ export class WhatsAppLink {
       await this.socket.sendPresenceUpdate(presence, chatJid);
     } catch (err) {
       this.logger.debug({ err, chatJid, presence }, "Failed to send presence update");
+    }
+  }
+
+  async markAsRead(keys: proto.IMessageKey | proto.IMessageKey[]): Promise<void> {
+    if (!this.socket || typeof this.socket.readMessages !== "function") return;
+    const list = Array.isArray(keys) ? keys : [keys];
+    const validKeys = list.filter(
+      (k): k is proto.IMessageKey => Boolean(k && k.remoteJid && k.id && !k.fromMe)
+    );
+    if (validKeys.length === 0) return;
+
+    try {
+      await this.socket.readMessages(validKeys);
+    } catch (err) {
+      this.logger.debug({ err, count: validKeys.length }, "Failed to send read receipt");
     }
   }
 
