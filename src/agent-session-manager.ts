@@ -510,6 +510,9 @@ export class AgentSessionManager {
     const progressSteps: string[] = [];
     let turnsCount = 0;
     const startTime = Date.now();
+    let turnFinished = false;
+    let progressCompleted = false;
+    let progressFlushChain: Promise<void> = Promise.resolve();
 
     const shouldShowProgress = () => {
       if (this.progressMinSteps === 0 || this.progressMinSeconds === 0) {
@@ -524,20 +527,44 @@ export class AgentSessionManager {
       return false;
     };
 
-    const flushProgress = async () => {
-      if (!shouldShowProgress() || progressSteps.length === 0) {
-        return;
-      }
-      const progressText = `⏳ _Working on your request..._\n\n${progressSteps.join("\n")}`;
-      try {
-        if (!progressKey) {
-          const msgId = await waLink.sendMessage(chatJid, progressText);
-          progressKey = { remoteJid: chatJid, id: msgId, fromMe: true };
-        } else if (typeof (waLink as any).editMessage === "function") {
-          await (waLink as any).editMessage(chatJid, progressKey, progressText);
+    const flushProgress = (): Promise<void> => {
+      progressFlushChain = progressFlushChain
+        .then(async () => {
+          if (!shouldShowProgress() || progressSteps.length === 0) {
+            return;
+          }
+          if (turnFinished && !progressKey) {
+            return;
+          }
+          const progressText = `⏳ _Working on your request..._\n\n${progressSteps.join("\n")}`;
+          try {
+            if (!progressKey) {
+              const msgId = await waLink.sendMessage(chatJid, progressText);
+              progressKey = { remoteJid: chatJid, id: msgId, fromMe: true };
+            } else if (typeof (waLink as any).editMessage === "function") {
+              await (waLink as any).editMessage(chatJid, progressKey, progressText);
+            }
+          } catch {
+            // non-fatal progress update
+          }
+        })
+        .catch(() => {});
+      return progressFlushChain;
+    };
+
+    const finalizeProgressBubble = async () => {
+      if (progressCompleted) return;
+      if (progressKey && typeof (waLink as any).editMessage === "function") {
+        progressCompleted = true;
+        try {
+          await (waLink as any).editMessage(
+            chatJid,
+            progressKey,
+            `✅ _Completed (${turnsCount} turn${turnsCount === 1 ? "" : "s"})_`
+          );
+        } catch {
+          // non-fatal
         }
-      } catch {
-        // non-fatal progress update
       }
     };
 
@@ -659,6 +686,15 @@ export class AgentSessionManager {
       }
 
       if (reply && reply.trim().length > 0) {
+        turnFinished = true;
+        clearInterval(heartbeat);
+        if (typeof unsubscribe === "function") {
+          unsubscribe();
+          unsubscribe = undefined;
+        }
+        await progressFlushChain;
+        await finalizeProgressBubble();
+
         const cleanReply = stripTimeAwareTags(reply);
         const chunks = chunkMessage(cleanReply, 4000);
         for (const chunk of chunks) {
@@ -671,21 +707,13 @@ export class AgentSessionManager {
       }
       return null;
     } finally {
+      turnFinished = true;
       if (typeof unsubscribe === "function") {
         unsubscribe();
       }
       clearInterval(heartbeat);
-      if (progressKey && typeof (waLink as any).editMessage === "function") {
-        try {
-          await (waLink as any).editMessage(
-            chatJid,
-            progressKey,
-            `✅ _Completed (${turnsCount} turn${turnsCount === 1 ? "" : "s"})_`
-          );
-        } catch {
-          // non-fatal
-        }
-      }
+      await progressFlushChain;
+      await finalizeProgressBubble();
       await waLink.sendPresenceUpdate(chatJid, "paused");
     }
   }
@@ -736,10 +764,12 @@ export class AgentSessionManager {
   ): Promise<boolean> {
     const session = this.liveSessions.get(sessionId);
     if (session && typeof (session as any).steer === "function" && (session as any).isStreaming) {
+      // Invoke steer synchronously while isStreaming is true before awaiting markAsRead
+      const steerPromise = Promise.resolve((session as any).steer(text));
       if (messageKey && typeof (waLink as any).markAsRead === "function") {
         await (waLink as any).markAsRead(messageKey).catch(() => {});
       }
-      await (session as any).steer(text);
+      await steerPromise;
       return true;
     }
     this.deliverMessage(sessionId, chatJid, text, waLink, undefined, undefined, messageKey).catch(() => {});

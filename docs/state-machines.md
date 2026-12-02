@@ -263,9 +263,9 @@ stateDiagram-v2
 ### Issue 4 (P2): Progress Bubble Race & `/steer` TOCTOU Window
 - **Defect 4.1 — Concurrent `flushProgress()` duplicate bubbles & `finally` race:**
   - *Evidence:* [agent-session-manager.ts:459-481, 521, 590-601](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/agent-session-manager.ts#L459-L481)
-  - *Reachability:* `heartbeat` and `message_end` call `flushProgress()` concurrently while `waLink.sendMessage` is awaiting, producing duplicate `"⏳ Working..."` bubbles or stranding `"⏳ Working..."` after the final reply when `finally` sees `progressKey === undefined`.
-  - *Status:* Open
+  - *Reachability:* `heartbeat` and `message_end` called `flushProgress()` concurrently while `waLink.sendMessage` was awaiting, producing duplicate `"⏳ Working..."` bubbles or stranding `"⏳ Working..."` after the final reply when `finally` saw `progressKey === undefined`.
+  - *Status:* **Fixed** — serialized `flushProgress()` onto `progressFlushChain`, guarded late bubble creation with `turnFinished`, and awaited `progressFlushChain` + `finalizeProgressBubble()` before final reply dispatch and in `finally`; verified in [turn-progress-steer.regression.test.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/tests/regressions/turn-progress-steer.regression.test.ts).
 - **Defect 4.2 — `/steer` TOCTOU race across `await markAsRead`:**
   - *Evidence:* [agent-session-manager.ts:643-650](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/agent-session-manager.ts#L643-L650)
-  - *Reachability:* `steerSession` checks `session.isStreaming` and then awaits `waLink.markAsRead(messageKey)` before calling `session.steer(text)`. If the active turn finishes during `markAsRead`, `steer()` runs on an idle session instead of falling back to `deliverMessage`.
-  - *Status:* Open
+  - *Reachability:* `steerSession` checked `session.isStreaming` and then awaited `waLink.markAsRead(messageKey)` before calling `session.steer(text)`. If the active turn finished during `markAsRead`, `steer()` ran on an idle session instead of falling back to `deliverMessage`.
+  - *Status:* **Fixed** — `steerSession` invokes `session.steer(text)` synchronously while `isStreaming` is `true` before awaiting `markAsRead`; verified in [turn-progress-steer.regression.test.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/tests/regressions/turn-progress-steer.regression.test.ts).
