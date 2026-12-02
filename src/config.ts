@@ -24,6 +24,8 @@ export interface AppConfig {
   qrHttpPort?: number;
   progressMinSteps: number;
   progressMinSeconds: number;
+  messageDebounceEnabled: boolean;
+  messageDebounceMs: number;
   ollamaHost?: string;
   opendesignBaseUrl?: string;
   compaction: CompactionConfig;
@@ -72,6 +74,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const qrHttpPort = env.QR_HTTP_PORT ? parseInt(env.QR_HTTP_PORT, 10) : undefined;
   const progressMinSteps = env.PROGRESS_MIN_STEPS !== undefined ? parseInt(env.PROGRESS_MIN_STEPS, 10) : 3;
   const progressMinSeconds = env.PROGRESS_MIN_SECONDS !== undefined ? parseInt(env.PROGRESS_MIN_SECONDS, 10) : 90;
+
+  const rawDebounceEnabled = (env.MESSAGE_DEBOUNCE_ENABLED ?? env.DEBOUNCE_ENABLED)?.trim().toLowerCase();
+  const parsedDebounceEnabled =
+    rawDebounceEnabled === undefined || rawDebounceEnabled === ""
+      ? true
+      : !["false", "0", "no", "off"].includes(rawDebounceEnabled);
+
+  const rawDebounceMs = (env.MESSAGE_DEBOUNCE_MS ?? env.DEBOUNCE_MS)?.trim();
+  const parsedDebounceMs =
+    rawDebounceMs !== undefined && rawDebounceMs !== "" ? parseInt(rawDebounceMs, 10) : 2000;
+  const messageDebounceMs = Number.isNaN(parsedDebounceMs) ? 2000 : Math.max(0, parsedDebounceMs);
+  const messageDebounceEnabled = parsedDebounceEnabled && messageDebounceMs > 0;
   const rawOllamaHost = env.OLLAMA_HOST?.trim();
   const ollamaHost =
     env.OLLAMA_BASE_URL?.trim() ||
@@ -143,6 +157,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     qrHttpPort,
     progressMinSteps,
     progressMinSeconds,
+    messageDebounceEnabled,
+    messageDebounceMs,
     ollamaHost,
     opendesignBaseUrl,
     compaction,
