@@ -27,16 +27,37 @@ export class SessionRegistry {
       );
       CREATE INDEX IF NOT EXISTS idx_sessions_chat_jid ON sessions(chat_jid);
       CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);
+
+      -- Deduplicate any pre-existing duplicate active sessions per chat_jid before enforcing unique index
+      UPDATE sessions
+      SET status = 'paused'
+      WHERE status = 'active'
+        AND rowid NOT IN (
+          SELECT MAX(rowid) FROM sessions WHERE status = 'active' GROUP BY chat_jid
+        );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_one_active_per_chat
+        ON sessions(chat_jid) WHERE status = 'active';
     `);
   }
 
   createSession(id: string, chatJid: string): SessionRecord {
     const now = new Date().toISOString();
-    const stmt = this.db.prepare(`
-      INSERT INTO sessions (id, chat_jid, status, created_at, last_active_at)
-      VALUES (?, ?, 'active', ?, ?)
-    `);
-    stmt.run(id, chatJid, now, now);
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE sessions SET status = 'paused', last_active_at = ? WHERE chat_jid = ? AND status = 'active' AND id != ?`
+        )
+        .run(now, chatJid, id);
+
+      this.db
+        .prepare(
+          `INSERT INTO sessions (id, chat_jid, status, created_at, last_active_at)
+           VALUES (?, ?, 'active', ?, ?)`
+        )
+        .run(id, chatJid, now, now);
+    });
+    tx();
 
     return {
       id,
@@ -80,11 +101,20 @@ export class SessionRegistry {
 
   resumeSession(id: string, newChatJid: string): SessionRecord {
     const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE sessions SET chat_jid = ?, status = 'active', last_active_at = ? WHERE id = ?`
-      )
-      .run(newChatJid, now, id);
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE sessions SET status = 'paused', last_active_at = ? WHERE chat_jid = ? AND status = 'active' AND id != ?`
+        )
+        .run(now, newChatJid, id);
+
+      this.db
+        .prepare(
+          `UPDATE sessions SET chat_jid = ?, status = 'active', last_active_at = ? WHERE id = ?`
+        )
+        .run(newChatJid, now, id);
+    });
+    tx();
 
     const record = this.findById(id);
     if (!record) {

@@ -35,6 +35,7 @@ export class SessionGatekeeper {
   private readonly onOllamaCommand?: (command: string, chatJid: string) => Promise<string> | string;
 
   private readonly initRegex = /^\/init-session\s+(\S+)(?:\s+([0-9a-f-]{36}))?$/i;
+  private readonly chatLocks = new Map<string, Promise<any>>();
 
   constructor(options: SessionGatekeeperOptions) {
     this.secretWord = options.secretWord;
@@ -47,6 +48,34 @@ export class SessionGatekeeper {
   }
 
   async handleMessage(msg: {
+    chatJid: string;
+    senderJid: string;
+    text: string;
+    kind?: MessageKind;
+    rawMessage?: any;
+    mediaInfo?: any;
+  }): Promise<GatekeeperDecision> {
+    const previous = this.chatLocks.get(msg.chatJid) || Promise.resolve();
+    const currentTask = (async () => {
+      try {
+        await previous;
+      } catch {
+        // Ignore prior failure so subsequent messages are not blocked
+      }
+      return this._handleMessage(msg);
+    })();
+
+    this.chatLocks.set(msg.chatJid, currentTask);
+    try {
+      return await currentTask;
+    } finally {
+      if (this.chatLocks.get(msg.chatJid) === currentTask) {
+        this.chatLocks.delete(msg.chatJid);
+      }
+    }
+  }
+
+  private async _handleMessage(msg: {
     chatJid: string;
     senderJid: string;
     text: string;
@@ -94,6 +123,12 @@ export class SessionGatekeeper {
         }
 
         const existingRecord = this.registry.findById(providedUuid);
+        if (existingRecord && existingRecord.status === "active" && existingRecord.chatJid !== msg.chatJid) {
+          // Dispose live session bound to the previous chat before rebinding to msg.chatJid
+          if (this.onSessionPaused) {
+            await this.onSessionPaused(providedUuid);
+          }
+        }
         if (existingRecord) {
           this.registry.resumeSession(providedUuid, msg.chatJid);
         } else {
