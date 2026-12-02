@@ -16,6 +16,7 @@ import { MediaManager } from "./media-manager.js";
 import { isMessageAddressed } from "./addressing-gate.js";
 import { formatUserPromptWithAttribution, unwrapMessageContent, type ExtractedMessage } from "./message-extractor.js";
 import { ChatHistoryBuffer } from "./chat-history-buffer.js";
+import { ChatHistoryStore } from "./chat-history-store.js";
 
 export interface GroupMetadataCacheEntry {
   count: number;
@@ -362,6 +363,7 @@ export async function main() {
   registryDb.pragma("busy_timeout = 5000");
 
   const registry = new SessionRegistry(registryDb);
+  const chatHistoryStore = new ChatHistoryStore(path.join(config.dataDir, "wa-history.sqlite"));
 
   let waLink: WhatsAppLink;
 
@@ -398,6 +400,11 @@ export async function main() {
     ollamaHost: config.ollamaHost,
     opendesignBaseUrl: config.opendesignBaseUrl,
     schedulerEngine: scheduler,
+    chatHistoryStore,
+    chatHistoryFetcher: {
+      fetchMessageHistory: (count, oldestMsgKey, oldestMsgTimestampMs) =>
+        waLink.fetchMessageHistory(count, oldestMsgKey, oldestMsgTimestampMs),
+    },
   });
 
   // Initialize Session Gatekeeper
@@ -435,6 +442,9 @@ export async function main() {
       groupMetadataCache.delete(chatJid);
       logger.debug({ chatJid }, "Invalidated group metadata cache on group update");
     },
+    onHistoryMessages: (messages) => {
+      chatHistoryStore.ingestRawMessages(messages);
+    },
     onMessage: (msg, sock) => inboundHandler(msg, sock),
     qrHttpPort: config.qrHttpPort,
   });
@@ -455,6 +465,7 @@ export async function main() {
     scheduler.stop();
     await waLink.stop();
     await agentManager.disposeAll();
+    chatHistoryStore.close();
     registryDb.close();
     process.exit(0);
   };
