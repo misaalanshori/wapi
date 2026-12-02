@@ -1,0 +1,271 @@
+# WAPI State Machines & Concurrency Audit
+
+This document catalogs every explicit and implicit state machine in WAPI, defines its state carriers, invariants, and transition tables, and tracks confirmed reachable invalid states and transitions (including under retries and concurrency).
+
+---
+
+## Inventory
+
+| ID | State Machine | Kind | Primary Files |
+|---|---|---|---|
+| **SM-1** | WhatsApp Transport & Reconnect Lifecycle | Implicit | [whatsapp-link.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/whatsapp-link.ts), [reconnect-policy.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/reconnect-policy.ts) |
+| **SM-2** | Chat & Session Routing Lifecycle | Explicit (SQLite) + Implicit (RAM/`meta.json`) | [session-registry.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/session-registry.ts), [session-gatekeeper.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/session-gatekeeper.ts), [agent-session-manager.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/agent-session-manager.ts), [index.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/index.ts) |
+| **SM-3** | Self-Managed Schedule & Engine Lifecycle | Explicit (SQLite) + Implicit (Min-Heap/Timer) | [scheduler-engine.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/scheduler-engine.ts), [schedules-db.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/schedules-db.ts) |
+| **SM-4** | Turn Execution, Model Fallback, Steering, & Progress Bubble | Implicit | [agent-session-manager.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/agent-session-manager.ts) |
+| **SM-5** | 3-Tier Idle Compaction | Implicit | [compaction-coordinator.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/compaction-coordinator.ts), [agent-session-manager.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/agent-session-manager.ts) |
+| **SM-6** | Outbound Echo Suppression | Implicit | [echo-tracker.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/echo-tracker.ts) |
+| **SM-7** | Ambient Group Chatter Buffer | Implicit | [chat-history-buffer.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/chat-history-buffer.ts), [index.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/index.ts) |
+| **SM-8** | Group Metadata Cache | Implicit | [index.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/index.ts), [whatsapp-link.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/whatsapp-link.ts) |
+
+---
+
+## SM-1: WhatsApp Transport & Reconnect Lifecycle
+
+### State Carrier
+- `WhatsAppLink`: `socket`, `isStopping`, `reconnectTimeout`, `retryCount`, `currentQrText`, `startGeneration` (post-fix)
+- Disk: `DATA_DIR/baileys-auth/` (`creds.json`, Signal keys)
+
+### States
+`Stopped`, `Starting` (`start()` awaiting `mkdir` / `useMultiFileAuthState` / `fetchLatestBaileysVersion`), `Connecting`, `ShowingQR`, `Open`, `BackoffWait`, `WipingAuth` (`401 loggedOut`).
+
+### Invariants
+1. **Single active socket:** At most one active `WASocket` emits handled lifecycle events (`this.socket === sock`).
+2. **Shutdown finality:** Once `stop()` is called, no in-flight `start()`, `close` event, or reconnect timer may attach a socket or schedule another reconnect until an explicit `start()`.
+3. **Liveness under transient failure:** While `!isStopping`, any disconnect or failed reconnect `start()` must transition to `BackoffWait` / `Connecting` — never wedged at `socket === null && reconnectTimeout === null && !isStopping`.
+4. **Auth wipe boundary:** `authDir` is wiped if and only if `statusCode === DisconnectReason.loggedOut` (`401`).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Stopped
+    Stopped --> Starting : "start()"
+    Starting --> Connecting : "makeWASocket + attachSocketEvents"
+    Starting --> BackoffWait : "start() rejects while !isStopping"
+    Starting --> Stopped : "stop() during await"
+    Connecting --> ShowingQR : "connection.update qr"
+    ShowingQR --> ShowingQR : "new qr (~20s)"
+    ShowingQR --> Open : "connection === open"
+    Connecting --> Open : "connection === open"
+    Open --> BackoffWait : "connection === close (not 401)"
+    Connecting --> BackoffWait : "connection === close (not 401)"
+    ShowingQR --> BackoffWait : "connection === close (not 401)"
+    Open --> WipingAuth : "connection === close (401 loggedOut)"
+    Connecting --> WipingAuth : "connection === close (401 loggedOut)"
+    WipingAuth --> Starting : "fs.rm(authDir) + scheduleReconnect(0)"
+    BackoffWait --> Starting : "timer fires / backoff <= 0"
+    Open --> Stopped : "stop()"
+    Connecting --> Stopped : "stop()"
+    ShowingQR --> Stopped : "stop()"
+    BackoffWait --> Stopped : "stop()"
+```
+
+### Transition Table
+| Current State | Event / Trigger | Guard | Next State | Side Effects |
+|---|---|---|---|---|
+| `Stopped` | `start()` | `isStopping = false` | `Starting` -> `Connecting` | Creates `authDir`, loads auth, creates & attaches `WASocket` |
+| `Starting` | `stop()` | `isStopping` becomes `true` | `Stopped` | Cancels pending socket creation on next checkpoint |
+| `Connecting` | `connection.update (qr)` | `this.socket === sock` | `ShowingQR` | Renders QR ASCII, updates `currentQrText` |
+| `Connecting` / `ShowingQR` | `connection.update (open)` | `this.socket === sock` | `Open` | `retryCount = 0`, `currentQrText = null`, calls `onReady()` |
+| `Open` / `Connecting` / `ShowingQR` | `connection.update (close)` | `!isStopping && this.socket === sock && statusCode !== 401` | `BackoffWait` | `retryCount++`, `scheduleReconnect(decision.backoffMs)` |
+| `Open` / `Connecting` | `connection.update (close)` | `!isStopping && this.socket === sock && statusCode === 401` | `WipingAuth` -> `Starting` | Removes `authDir`, `retryCount = 0`, `scheduleReconnect(0)` |
+| `BackoffWait` | Reconnect timer fires | `!isStopping` | `Starting` | Calls `start()`; on rejection schedules retry via `scheduleReconnect` |
+| Any active state | `stop()` | — | `Stopped` | `isStopping = true`, clears `reconnectTimeout`, closes HTTP server & detaches `socket` |
+
+---
+
+## SM-2: Chat & Session Routing Lifecycle
+
+### State Carrier
+- SQLite (`DATA_DIR/registry.sqlite`): `sessions(id, chat_jid, status IN ('active', 'paused'), created_at, last_active_at)`
+- `AgentSessionManager` RAM: `liveSessions`, `sessionQueues`, `fallbackActiveSessions`, `sessionChatJids`, `pendingCreations`, `sessionEpochs`
+- Disk: `DATA_DIR/sessions/<uuid>/meta.json` (`chatJid`, `piSessionFile`)
+
+### States
+- **Per Session UUID:** `NonExistent`, `ActiveCold` (`active` in SQLite, not in `liveSessions`), `ActiveWarm` (`active` in SQLite, cached in `liveSessions` bound to `chatJid`), `Paused` (`paused` in SQLite, disposed from `liveSessions`).
+- **Per Chat JID:** `Locked/Uninitialized` (0 `active` rows), `Unlocked/Active` (exactly 1 `active` row).
+
+### Invariants
+1. **One-Active-Per-Chat:** For any `chat_jid`, `COUNT(*) WHERE chat_jid = ? AND status = 'active'` is `0` or `1`.
+2. **Chat-Binding Coherence:** If `liveSessions.get(S)` exists, its `send_file` JID, `chat_history` JID, system preamble, and `meta.json.chatJid` match `registry.findById(S).chatJid`.
+3. **Paused Silence & Disposal:** Pausing `S` disposes `liveSessions.get(S)`, clears `fallbackActiveSessions`, clears `ChatHistoryBuffer` for its chat, and fences queued/in-flight turns so they cannot re-create `S` or emit outbound replies.
+4. **Single Instantiation:** Concurrent `getOrCreateSession(S, ...)` callers share one in-flight creation promise.
+
+```mermaid
+stateDiagram-v2
+    [*] --> NonExistent
+    NonExistent --> ActiveCold : "/init-session secret (no uuid)"
+    ActiveCold --> ActiveWarm : "getOrCreateSession(S, chatJid)"
+    ActiveWarm --> ActiveWarm : "deliverMessage / /session / /steer"
+    ActiveWarm --> Paused : "/deinit-session or chat migration"
+    ActiveCold --> Paused : "/deinit-session"
+    Paused --> ActiveCold : "/init-session secret uuid"
+    ActiveWarm --> ActiveCold : "disposeAll() or cross-chat resume"
+```
+
+### Transition Table
+| Current State | Event / Trigger | Guard | Next State | Side Effects |
+|---|---|---|---|---|
+| `Locked` (`NonExistent`) | Non-init msg or wrong secret | `!activeSession` | `Locked` | `drop` (no reply, no read receipt, no typing) |
+| `Locked` | `/init-session <secret>` | Valid secret, no UUID | `ActiveCold` | `createSession(uuid, chatJid)`, reply with UUID |
+| `Locked` | `/init-session <secret> <uuid>` | Valid secret, UUID exists on disk | `ActiveCold` | Disposes prior chat binding if migrating; `resumeSession(uuid, chatJid)`, `catchUpSession(uuid)` |
+| `ActiveCold` | `deliverMessage` / `/session` | `epoch` unchanged | `ActiveWarm` | Single-flight `sessionFactory`, binds `send_file`/`chat_history`/preamble to `chatJid` |
+| `ActiveWarm` / `ActiveCold` | `/deinit-session` | Active session in chat | `Paused` | `pauseSession(id)`, `disposeSession(id)` (bumps epoch, clears fallback/timers), clears `ChatHistoryBuffer` |
+| `ActiveWarm` | `/init-session <secret> <S>` in `chatB` | `chatB !== chatA` | `ActiveCold` (`chatB`) | Disposes old `chatA` `AgentSession`, updates `registry` + `meta.json` to `chatB` |
+
+---
+
+## SM-3: Self-Managed Schedule & Engine Lifecycle
+
+### State Carrier
+- SQLite (`sessions/<uuid>/schedules.sqlite`): `schedules(id, kind, cron_expr, next_fire_at, last_fired_at, enabled)`
+- `SchedulerEngine` RAM: `heap`, `timer`, `isRunning`, `isStopped`, `isTicking`, `needsRetick`, `inFlightKeys`
+
+### States
+- **Per Schedule:** `Armed` (`enabled = 1`, in heap), `Firing` (in `inFlightKeys`), `MissedPendingCatchUp` (`enabled = 1`, `next_fire_at <= now` while paused/offline), `CompletedOrCanceled` (`enabled = 0`).
+- **Engine:** `Idle` (empty heap), `TimerArmed`, `Ticking`, `Stopped`.
+
+### Invariants
+1. **Single-Flight `tick()`:** At most one `tick()` executes at any instant (`isTicking`), and no schedule ID runs concurrently between `tick()` and `catchUpSession()` (`inFlightKeys`).
+2. **Paused One-Shot Preservation:** A `kind = 'once'` schedule only transitions `enabled = 1 -> 0` when dispatched to an active session or explicitly canceled — never when skipped because its session is `paused`.
+3. **Catch-Up Provenance:** Overdue one-shot schedules fired on `start()` or `catchUpSession()` include `(catch-up)` in their prompt.
+4. **Stop Finality:** Once `stop()` runs, no in-flight `tick()` may push onto `heap` or re-arm `timer`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Armed : "createSchedule() / loadSessionSchedules()"
+    Armed --> Firing : "tick() due & session active"
+    Armed --> MissedPendingCatchUp : "tick() due while session paused"
+    MissedPendingCatchUp --> Firing : "catchUpSession() on resume"
+    Firing --> CompletedOrCanceled : "kind=once -> enabled=0"
+    Firing --> Armed : "kind=recurring -> next future fire"
+    Armed --> CompletedOrCanceled : "cancelSchedule()"
+    MissedPendingCatchUp --> CompletedOrCanceled : "cancelSchedule()"
+```
+
+### Transition Table
+| Current State | Event / Trigger | Guard | Next State | Side Effects |
+|---|---|---|---|---|
+| `Idle` / `TimerArmed` | `createSchedule` | Not stopped; `< maxSchedules` | `TimerArmed` | Inserts SQLite row (`enabled=1`), pushes heap, `armTimer()` |
+| `Armed` (`once`) | `tick()` due | `session.status === 'active'` | `CompletedOrCanceled` | Marks `enabled=0` before awaiting `onFire(...)` |
+| `Armed` (`once`) | `tick()` due | `session.status !== 'active'` | `MissedPendingCatchUp` | Skips `onFire`, keeps `enabled=1` in SQLite |
+| `Armed` (`recurring`) | `tick()` due | Valid `cronExpr` | `Armed` | Updates `next_fire_at` to next future occurrence, dispatches `onFire` if active |
+| `MissedPendingCatchUp` | `catchUpSession(id)` or `start()` | `session.status === 'active'` & not in `inFlightKeys` | `CompletedOrCanceled` (`once`) / `Armed` (`recurring`) | Marks fired, dispatches `(catch-up)` prompt for `once` |
+| `Ticking` | `stop()` | — | `Stopped` | `isStopped = true`, clears `timer` and `heap`; in-flight `tick()` skips re-arm |
+
+---
+
+## SM-4: Turn Execution, Model Fallback, Steering, & Progress Bubble
+
+### State Carrier
+- `AgentSessionManager` RAM: `sessionQueues`, `fallbackActiveSessions`, `lastTurnTimestampBySession`, `sessionEpochs`
+- Per-turn locals in `_executeDeliverMessage`: `turnsCount`, `startTime`, `progressSteps`, `progressKey`, `turnFinished`, `progressFlushChain`, `heartbeat`
+
+### States
+- **Turn:** `Idle` -> `Queued` -> `ExecutingTurn` -> `Settling` -> `Idle`
+- **Model:** `PrimaryActive` <-> `FallbackActive`
+- **Progress Bubble:** `SilentDebounce` -> `CreatingBubble` -> `EditingInPlace` -> `CompletedBubble`
+
+### Invariants
+1. **FIFO Per Session:** At most one turn executes per `sessionId` at any time.
+2. **Single Progress Bubble:** At most one `"⏳ Working..."` message is sent per turn; `finally` awaits any in-flight flush before editing to `"✅ Completed"`, and never strands `"⏳ Working..."` after turn completion.
+3. **Synchronous Steer Guard:** `steerSession` calls `session.steer(text)` synchronously while `session.isStreaming` is `true` before any async `markAsRead` yield.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Queued : "deliverMessage()"
+    Queued --> ExecutingTurn : "prior turn settles & epoch valid"
+    Queued --> Idle : "epoch bumped (paused)"
+    ExecutingTurn --> ExecutingTurn : "primary fails -> setModel(fallback) + retry"
+    ExecutingTurn --> Settling : "prompt resolves/throws"
+    Settling --> Idle : "await progressFlushChain -> edit ✅ -> presence paused"
+```
+
+---
+
+## SM-5: 3-Tier Idle Compaction
+
+- **Files:** [compaction-coordinator.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/compaction-coordinator.ts), [agent-session-manager.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/agent-session-manager.ts)
+- **State Carrier:** `timers: Map<sessionId, Timeout>`, `sessionTokens: Map<sessionId, number>`
+- **States:** `BelowThreshold` (`tokens < softLimitTokens`), `IdleCountdown` (`tokens >= softLimitTokens`, timer armed), `Compacting` (queued onto `sessionQueues`), `Disposed`.
+- **Transitions:** `recordTurnTokens(id, n)` cancels any prior timer and arms a new `idleMinutes` timer iff `n >= softLimitTokens`. `deliverMessage` and `disposeSession` cancel the active timer. After `session.compact(instructions)`, `sessionTokens` should reflect post-compaction token usage.
+
+---
+
+## SM-6: Outbound Echo Suppression
+
+- **Files:** [echo-tracker.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/echo-tracker.ts)
+- **State Carrier:** `ids: Set<string>`, `timers: Map<string, NodeJS.Timeout>` (post-fix)
+- **States:** `Untracked` -> `TrackedTTL` -> `Expired`.
+- **Invariant:** Re-tracking an existing `id` resets its TTL timer rather than leaving an earlier timer to prematurely delete `id`; `clear()` cancels all pending timers.
+
+---
+
+## SM-7: Ambient Group Chatter Buffer
+
+- **Files:** [chat-history-buffer.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/chat-history-buffer.ts), [index.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/index.ts)
+- **State Carrier:** `buffers: Map<chatJid, AmbientChatMessage[]>` (max 15)
+- **States:** `Empty` -> `Accumulating (1..15)` -> `Empty` (via `flushFormattedContext` on addressed `forward` or `clear` on `/deinit-session`).
+
+---
+
+## SM-8: Group Metadata Cache
+
+- **Files:** [index.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/index.ts#L432-L445), [whatsapp-link.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/whatsapp-link.ts#L311-L325)
+- **State Carrier:** `groupMetadataCache: Map<chatJid, GroupMetadataCacheEntry>` (5-minute TTL)
+- **States:** `Cold` -> `Fresh` (`expiresAt > now`) -> `Expired` (`expiresAt <= now`) / `Invalidated` (deleted via `onGroupUpdate` on `group-participants.update` / `groups.update`).
+
+---
+
+## Prioritized Confirmed Defects & Issue Tracker
+
+### Issue 1 (P0): `SchedulerEngine` Drops Paused One-Shot Reminders, Allows Concurrent `tick()`, & Resurrects After `stop()`
+- **Defect 1.1 — Silent permanent loss of paused one-shot schedules:**
+  - *Evidence:* [scheduler-engine.ts:316-335](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/scheduler-engine.ts#L316-L335)
+  - *Reachability:* A `once` schedule is created, then `/deinit-session` pauses the session. When `nextFireAt` arrives, `tick()` sets `isActive = false` (line 317), skips `onFire`, and unconditionally executes `db.markFired(sched.id, ..., null)` at line 334, setting `enabled = 0`. Subsequent `catchUpSession()` on resume reads only `enabled = 1` rows and never fires the missed task.
+  - *Status:* Open
+- **Defect 1.2 — `tick()` re-entrancy & `catchUpSession()` duplicate firing:**
+  - *Evidence:* [scheduler-engine.ts:284-360](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/scheduler-engine.ts#L284-L360), [230-282](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/scheduler-engine.ts#L230-L282)
+  - *Reachability:* `tick()` clears `this.timer = null` (line 297) and `await`s `this.onFire(...)` (lines 322-327) before calling `db.markFired` (lines 334/342). If `createSchedule`/`cancelSchedule`/`catchUpSession` calls `armTimer()` during that `await`, `armTimer()` sees `this.timer === null` and spawns a concurrent `tick()`, while `catchUpSession()` still sees `enabled = 1` in SQLite and fires the in-flight job twice.
+  - *Status:* Open
+- **Defect 1.3 — Post-`stop()` timer resurrection & missing `(catch-up)` tag on startup:**
+  - *Evidence:* [scheduler-engine.ts:100-125, 320, 344-369](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/scheduler-engine.ts#L100-L125)
+  - *Reachability:* Calling `stop()` while `tick()` awaits `onFire()` is undone when `tick()` resumes and pushes recurring jobs onto `heap` and calls `armTimer()`. Overdue one-shot jobs loaded by `loadSessionSchedules()` fire via `tick()` without `(catch-up)` in the prompt.
+  - *Status:* Open
+
+### Issue 2 (P0): Session Lifecycle Split-Brain, Duplicate Active Sessions, Post-Pause Resurrection, & Double Creation
+- **Defect 2.1 — Cross-chat migration split-brain & isolation breach:**
+  - *Evidence:* [session-gatekeeper.ts:89-106](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/session-gatekeeper.ts#L89-L106), [agent-session-manager.ts:243-246, 296-308](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/agent-session-manager.ts#L243-L246)
+  - *Reachability:* Resuming an already-warm session `S1` from `chatA` into `chatB` via `/init-session <secret> <S1>` updates `registry.sqlite` to `chatB`, but `getOrCreateSession` returns the cached `liveSessions.get(S1)` whose `send_file`, `chat_history`, system preamble, and `meta.json` remain bound to `chatA`.
+  - *Status:* Open
+- **Defect 2.2 — Shadowed duplicate `active` sessions per `chat_jid`:**
+  - *Evidence:* [session-gatekeeper.ts:60-106](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/session-gatekeeper.ts#L60-L106), [session-registry.ts:20-48, 81-94](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/session-registry.ts#L20-L48)
+  - *Reachability:* Two concurrent `/init-session` commands interleave across `await this.sessionExistsOnDisk(providedUuid)` (gatekeeper line 90) and insert/resume two `status = 'active'` rows for one `chat_jid`. `/deinit-session` pauses only `LIMIT 1`, leaving the shadowed session active.
+  - *Status:* Open
+- **Defect 2.3 — Post-pause queued turn resurrection, stale `fallbackActiveSessions`, & stale ambient buffer:**
+  - *Evidence:* [agent-session-manager.ts:398-415, 486, 555, 668, 718-729](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/agent-session-manager.ts#L718-L729), [index.ts:159-165](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/index.ts#L159-L165)
+  - *Reachability:* A turn queued in `sessionQueues` before `/deinit-session` runs after `disposeSession()`, calls `getOrCreateSession()`, and replies into a paused chat. Meanwhile `disposeSession()` leaves `sessionId` in `fallbackActiveSessions`, breaking fallback retry on immediate resume (`!this.fallbackActiveSessions.has(sessionId)` is false), `/session` displays `this.model` instead of the active fallback model, `runCompaction` ignores pause epochs and doesn't refresh `CompactionCoordinator` token counts, and `/deinit-session` leaves group chatter in `ChatHistoryBuffer`.
+  - *Status:* Open
+- **Defect 2.4 — Concurrent `getOrCreateSession` double-instantiation:**
+  - *Evidence:* [agent-session-manager.ts:237-386, 486, 655](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/agent-session-manager.ts#L237-L246)
+  - *Reachability:* Calling `/session` (`getSessionStatusSummary`, unqueued) concurrently with `deliverMessage` on an `ActiveCold` session invokes `sessionFactory` twice for the same `.jsonl` file.
+  - *Status:* Open
+
+### Issue 3 (P1): `WhatsAppLink` Reconnect Deadlock, `stop()`/`start()` Race, & `EchoTracker` Timer Collision
+- **Defect 3.1 — Permanent reconnect deadlock when `start()` fails during retry:**
+  - *Evidence:* [whatsapp-link.ts:328-349](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/whatsapp-link.ts#L328-L349)
+  - *Reachability:* When `scheduleReconnect` invokes `this.start().catch(...)`, a rejection in `useMultiFileAuthState` / `makeWASocket` is swallowed without scheduling another retry, leaving `socket === null && reconnectTimeout === null && !isStopping`.
+  - *Status:* Open
+- **Defect 3.2 — `stop()` vs `start()` zombie socket & unfenced stale socket events:**
+  - *Evidence:* [whatsapp-link.ts:177-264, 510-535](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/whatsapp-link.ts#L177-L203)
+  - *Reachability:* `stop()` called while `start()` awaits `fetchLatestBaileysVersion` / `useMultiFileAuthState` lets `start()` attach a live `WASocket` after `stop()` returned; `connection.update` also processes late `close` events from superseded sockets. In `EchoTracker` ([echo-tracker.ts:9-24](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/echo-tracker.ts#L9-L24)), re-tracking an ID does not cancel the earlier timer.
+  - *Status:* Open
+
+### Issue 4 (P2): Progress Bubble Race & `/steer` TOCTOU Window
+- **Defect 4.1 — Concurrent `flushProgress()` duplicate bubbles & `finally` race:**
+  - *Evidence:* [agent-session-manager.ts:459-481, 521, 590-601](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/agent-session-manager.ts#L459-L481)
+  - *Reachability:* `heartbeat` and `message_end` call `flushProgress()` concurrently while `waLink.sendMessage` is awaiting, producing duplicate `"⏳ Working..."` bubbles or stranding `"⏳ Working..."` after the final reply when `finally` sees `progressKey === undefined`.
+  - *Status:* Open
+- **Defect 4.2 — `/steer` TOCTOU race across `await markAsRead`:**
+  - *Evidence:* [agent-session-manager.ts:643-650](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/agent-session-manager.ts#L643-L650)
+  - *Reachability:* `steerSession` checks `session.isStreaming` and then awaits `waLink.markAsRead(messageKey)` before calling `session.steer(text)`. If the active turn finishes during `markAsRead`, `steer()` runs on an idle session instead of falling back to `deliverMessage`.
+  - *Status:* Open
