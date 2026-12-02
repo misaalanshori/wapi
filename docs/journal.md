@@ -231,3 +231,4 @@
   - Updated `src/reconnect-policy.ts` to reconnect with exponential backoff on `badSession` (500) and reserve `WipeAndRepair` strictly for `loggedOut` (401).
   - Updated `src/whatsapp-link.ts` disconnect logs to record `statusCode` explicitly.
   - Added regression suite `tests/regressions/bad-session-reconnect.regression.test.ts`.
+- Verified Playwright inside `wapi-wa-assistant-1`: caught revision mismatch between Python Playwright (`1.63.0` -> `chromium-1243`) and global Node Playwright (`1.64+` -> `chromium-1255`). Updated `Dockerfile` to also run `playwright install --with-deps chromium` and `chmod -R 777 /ms-playwright`, rebuilt, and confirmed both Python (`153.0.8010.12`) and Node (`159.0.8154.6`) launch Chromium cleanly.

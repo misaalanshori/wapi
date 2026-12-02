@@ -235,3 +235,4 @@
 - [x] Annotated `docs/wa-assistant-srd.md` superseding `badSession` (500) auth-wipe rule
 - [x] Updated `src/reconnect-policy.ts` so `badSession` (500) reconnects with backoff while only `loggedOut` (401) triggers `WipeAndRepair`
 - [x] Regression test suite (`tests/regressions/bad-session-reconnect.regression.test.ts`), all gates green
+- [x] Installed matching Chromium browser (`playwright install --with-deps chromium`) for global Node Playwright in `Dockerfile`, verified both Python (`153.0.8010.12`) and Node (`159.0.8154.6`) launch inside container
