@@ -18,6 +18,7 @@ import { formatUserPromptWithAttribution, unwrapMessageContent, type ExtractedMe
 import { ChatHistoryBuffer } from "./chat-history-buffer.js";
 import { ChatHistoryStore } from "./chat-history-store.js";
 import { MessageDebouncer } from "./message-debouncer.js";
+import { HookEngine } from "./hook-engine.js";
 
 export interface GroupMetadataCacheEntry {
   count: number;
@@ -456,6 +457,28 @@ export async function main() {
     },
   });
 
+  // Initialize Programmatic Hook Engine (loopback 127.0.0.1 HTTP triggers)
+  const hookEngine = new HookEngine({
+    dataDir: config.dataDir,
+    registry,
+    tz: config.tz,
+    port: config.hookPort,
+    maxHooksPerSession: config.maxHooksPerSession,
+    minHookCooldownSeconds: config.minHookCooldownSeconds,
+    defaultHookTtlSeconds: config.defaultHookTtlSeconds,
+    onFire: async (item) => {
+      logger.info(
+        { sessionId: item.sessionId, hookId: item.hookId, reason: item.reason },
+        "Programmatic hook fired"
+      );
+      try {
+        await agentManager.deliverMessage(item.sessionId, item.chatJid, item.prompt, waLink);
+      } catch (err) {
+        logger.error({ err, sessionId: item.sessionId, hookId: item.hookId }, "Failed to deliver hook prompt to chat");
+      }
+    },
+  });
+
   // Initialize Agent Session Manager
   const agentManager = new AgentSessionManager({
     dataDir: config.dataDir,
@@ -472,6 +495,7 @@ export async function main() {
     ollamaHost: config.ollamaHost,
     opendesignBaseUrl: config.opendesignBaseUrl,
     schedulerEngine: scheduler,
+    hookEngine,
     defaultSender: {
       sendFile: (jid, payload) => waLink.sendFile(jid, payload),
       sendMessage: (jid, text) => waLink.sendMessage(jid, text),
@@ -515,6 +539,7 @@ export async function main() {
     },
     onSessionResumed: async (id) => {
       await scheduler.catchUpSession(id);
+      await hookEngine.catchUpSession(id);
     },
     onSessionStatus: async (sessionId, chatJid) => {
       return agentManager.getSessionStatusSummary(sessionId, chatJid);
@@ -564,6 +589,7 @@ export async function main() {
   const shutdown = async (signal: string) => {
     logger.info({ signal }, "Shutting down gracefully...");
     scheduler.stop();
+    await hookEngine.stop();
     messageDebouncer?.cancelAll();
     await waLink.stop();
     await agentManager.disposeAll();
@@ -576,6 +602,8 @@ export async function main() {
   process.on("SIGTERM", () => shutdown("SIGTERM"));
 
   await scheduler.start();
+  await hookEngine.start();
+  logger.info({ url: hookEngine.getBaseUrl() }, "Programmatic hook server listening on loopback");
   await waLink.start();
 }
 

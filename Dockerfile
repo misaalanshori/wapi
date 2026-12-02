@@ -40,5 +40,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts=false
 COPY --from=builder /app/dist/ ./dist/
 COPY pi-agent-home/ ./pi-agent-home/
+COPY scripts/wapi-hook /usr/local/bin/wapi-hook
+RUN sed -i 's/\r$//' /usr/local/bin/wapi-hook && chmod +x /usr/local/bin/wapi-hook
 
 ENTRYPOINT ["node", "dist/index.js"]

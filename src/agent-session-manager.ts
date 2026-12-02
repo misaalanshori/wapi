@@ -10,11 +10,13 @@ import type { WhatsAppLink } from "./whatsapp-link.js";
 
 import { registerSqliteStorageTool } from "./sqlite-storage.js";
 import { registerScheduleTool } from "./schedule-tool.js";
+import { registerHookTool } from "./hook-tool.js";
 import { registerSendFileTool, type SendFileSender } from "./send-file-tool.js";
 import { registerSendMessageTool, type SendMessageSender } from "./send-message-tool.js";
 import { registerChatHistoryTool, type ChatHistoryFetcher } from "./chat-history-tool.js";
 import type { ChatHistoryStore } from "./chat-history-store.js";
 import type { SchedulerEngine } from "./scheduler-engine.js";
+import type { HookEngine } from "./hook-engine.js";
 
 import { chunkMessage } from "./message-chunker.js";
 import { createTimeAwareExtension, stripTimeAwareTags } from "pi-time-aware";
@@ -97,6 +99,9 @@ export function buildDefaultPreamble(
   lines.push(
     `To look up past messages in this WhatsApp chat by keyword, time range, or surrounding context, use the 'chat_history' tool.`
   );
+  lines.push(
+    `For long-running or event-driven scripts (Python, Node, Bash, tmux), never block a turn with sleep loops; create a 'hook' tool endpoint, launch detached with 'wapi-hook run <url> -- <cmd>' (or POST to the returned 127.0.0.1 URL), end your turn cleanly, and let the hook wake you up automatically into this chat when done.`
+  );
   if (customSystemPrompt) {
     lines.push(`\n${customSystemPrompt}`);
   }
@@ -124,6 +129,7 @@ export interface AgentSessionManagerOptions {
   fallbackCheckIdleMinutes?: number;
   fallbackCheckIdleMs?: number;
   schedulerEngine?: SchedulerEngine;
+  hookEngine?: HookEngine;
   chatHistoryStore?: ChatHistoryStore;
   chatHistoryFetcher?: ChatHistoryFetcher;
   extensionFactories?: (sessionDir: string, sessionId: string) => any[];
@@ -151,6 +157,7 @@ export class AgentSessionManager {
   private readonly lastTurnTimestampBySession = new Map<string, number>();
   private readonly compactionCoordinator?: CompactionCoordinator;
   private readonly schedulerEngine?: SchedulerEngine;
+  private readonly hookEngine?: HookEngine;
   private readonly chatHistoryStore?: ChatHistoryStore;
   private readonly chatHistoryFetcher?: ChatHistoryFetcher;
   private readonly extensionFactories?: (sessionDir: string, sessionId: string) => any[];
@@ -213,6 +220,7 @@ export class AgentSessionManager {
       });
     }
     this.schedulerEngine = options.schedulerEngine;
+    this.hookEngine = options.hookEngine;
     this.chatHistoryStore = options.chatHistoryStore;
     this.chatHistoryFetcher = options.chatHistoryFetcher;
     this.extensionFactories = options.extensionFactories;
@@ -346,6 +354,9 @@ export class AgentSessionManager {
       if (this.schedulerEngine) {
         defaultFactories.push(registerScheduleTool(sessionId, this.schedulerEngine));
       }
+      if (this.hookEngine) {
+        defaultFactories.push(registerHookTool(sessionId, this.hookEngine));
+      }
 
       const resolveSender = (): OutboundToolSender | undefined =>
         this.sessionSenders.get(sessionId) ?? sender ?? this.defaultSender;
@@ -461,6 +472,7 @@ export class AgentSessionManager {
           "ls",
           "sqlite_storage",
           "schedule",
+          ...(this.hookEngine ? ["hook"] : []),
           "send_file",
           "send_message",
           ...(this.chatHistoryStore ? ["chat_history"] : []),
@@ -671,6 +683,8 @@ export class AgentSessionManager {
                   argPreview = `: ${tc.arguments.action}`;
                 } else if (tc.name === "schedule" && tc.arguments?.action) {
                   argPreview = `: ${tc.arguments.action}`;
+                } else if (tc.name === "hook" && tc.arguments?.action) {
+                  argPreview = `: ${tc.arguments.action}${tc.arguments?.label ? ` (${tc.arguments.label})` : ""}`;
                 } else if (tc.name === "send_file" && tc.arguments?.filePath) {
                   argPreview = `: ${path.basename(tc.arguments.filePath)}`;
                 } else if (tc.name === "send_message" && tc.arguments?.text) {
@@ -904,6 +918,15 @@ export class AgentSessionManager {
       try {
         const scheds = await this.schedulerEngine.listSchedules(sessionId);
         lines.push("", "*Schedules*", `• Active: ${scheds.length} schedule(s)`);
+      } catch {
+        // ignore
+      }
+    }
+
+    if (this.hookEngine) {
+      try {
+        const hooks = await this.hookEngine.listHooks(sessionId);
+        lines.push("", "*Hooks*", `• Active: ${hooks.length} hook(s)`);
       } catch {
         // ignore
       }
