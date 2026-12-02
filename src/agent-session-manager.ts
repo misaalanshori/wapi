@@ -153,6 +153,19 @@ export class AgentSessionManager {
 
   private readonly liveSessions = new Map<string, AgentSession>();
   private readonly sessionQueues = new Map<string, Promise<any>>();
+  private readonly sessionChatJids = new Map<string, string>();
+  private readonly pendingCreations = new Map<string, Promise<AgentSession>>();
+  private readonly sessionEpochs = new Map<string, number>();
+
+  private getEpoch(sessionId: string): number {
+    return this.sessionEpochs.get(sessionId) ?? 0;
+  }
+
+  private bumpEpoch(sessionId: string): number {
+    const next = this.getEpoch(sessionId) + 1;
+    this.sessionEpochs.set(sessionId, next);
+    return next;
+  }
 
   constructor(options: AgentSessionManagerOptions) {
     this.dataDir = options.dataDir;
@@ -242,147 +255,193 @@ export class AgentSessionManager {
   ): Promise<AgentSession> {
     const existing = this.liveSessions.get(sessionId);
     if (existing) {
-      return existing;
-    }
-
-    const sessionDir = this.getSessionDir(sessionId);
-    const piSessionDir = path.join(sessionDir, "pi-session");
-    const metaPath = path.join(sessionDir, "meta.json");
-
-    await fs.mkdir(sessionDir, { recursive: true });
-    await fs.mkdir(piSessionDir, { recursive: true });
-    await fs.mkdir(path.join(sessionDir, "storage-backups"), { recursive: true });
-
-    // Write or update meta.json
-    let meta: any = null;
-    try {
-      const raw = await fs.readFile(metaPath, "utf8");
-      meta = JSON.parse(raw);
-    } catch {
-      meta = {
-        sessionId,
-        chatJid,
-        createdAt: new Date().toISOString(),
-        model: {
-          id: this.model?.id,
-          provider: this.model?.provider,
-        },
-      };
-      await fs.writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8");
-    }
-
-    const defaultFactories = [
-      registerSqliteStorageTool(
-        path.join(sessionDir, "storage.sqlite"),
-        path.join(sessionDir, "storage-backups")
-      ),
-      createTimeAwareExtension({ timeZone: this.tz }),
-      createOpenDesignExtension({
-        baseUrl: this.opendesignBaseUrl,
-        models: this.model?.provider === "opendesign" ? [this.model] : undefined,
-      }),
-      createOllamaExtension({
-        baseUrl: this.ollamaHost,
-        models: this.model?.provider === "ollama" ? [this.model] : undefined,
-      }),
-    ];
-
-    if (this.schedulerEngine) {
-      defaultFactories.push(registerScheduleTool(sessionId, this.schedulerEngine));
-    }
-
-    const effectiveSender = sender || this.defaultSender;
-    if (effectiveSender) {
-      defaultFactories.push(registerSendFileTool(chatJid, sessionDir, effectiveSender));
-    }
-
-    if (this.chatHistoryStore) {
-      defaultFactories.push(
-        registerChatHistoryTool(chatJid, this.chatHistoryStore, this.tz, this.chatHistoryFetcher)
-      );
-    }
-
-    const customFactories = this.extensionFactories ? this.extensionFactories(sessionDir, sessionId) : [];
-    const factories = [...defaultFactories, ...customFactories];
-
-    const info: SessionPreambleInfo = {
-      chatJid,
-      sessionId,
-      isGroup: preambleInfo?.isGroup ?? false,
-      groupSubject: preambleInfo?.groupSubject,
-      groupDescription: preambleInfo?.groupDescription,
-      groupAdmins: preambleInfo?.groupAdmins,
-      participantCount: preambleInfo?.participantCount,
-    };
-
-    let preambleText: string;
-    if (this.formatPreamble) {
-      preambleText =
-        this.formatPreamble.length === 1
-          ? this.formatPreamble(info)
-          : this.formatPreamble(chatJid, sessionId);
-    } else {
-      preambleText = buildDefaultPreamble(info, this.tz, this.customSystemPrompt);
-    }
-
-    const resourceLoader = new DefaultResourceLoader({
-      cwd: sessionDir,
-      agentDir: this.sharedAgentDir,
-      appendSystemPromptOverride: (base) => [...base, preambleText],
-      extensionFactories: factories,
-    });
-
-    try {
-      await resourceLoader.reload();
-    } catch {
-      // safe fallback if sharedAgentDir is not yet populated
-    }
-
-    let sessionManager: SessionManager;
-    if (meta.piSessionFile && (await fs.access(meta.piSessionFile).then(() => true).catch(() => false))) {
-      sessionManager = SessionManager.open(meta.piSessionFile, piSessionDir);
-    } else {
-      const files = await fs.readdir(piSessionDir).catch(() => []);
-      const jsonlFiles = files.filter((f) => f.endsWith(".jsonl"));
-      if (jsonlFiles.length > 0) {
-        sessionManager = SessionManager.continueRecent(sessionDir, piSessionDir);
-      } else {
-        sessionManager = SessionManager.create(sessionDir, piSessionDir);
+      if (this.sessionChatJids.get(sessionId) === chatJid) {
+        return existing;
+      }
+      // Chat binding changed (cross-chat resume/migration): dispose stale session before rebinding
+      this.liveSessions.delete(sessionId);
+      this.fallbackActiveSessions.delete(sessionId);
+      try {
+        existing.dispose();
+      } catch {
+        // ignore dispose error
       }
     }
 
-    const currentSessionFile = sessionManager.getSessionFile();
-    if (currentSessionFile && meta.piSessionFile !== currentSessionFile) {
-      meta.piSessionFile = currentSessionFile;
-      await fs.writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8").catch(() => {});
+    const inFlight = this.pendingCreations.get(sessionId);
+    if (inFlight) {
+      if (this.sessionChatJids.get(sessionId) === chatJid) {
+        return inFlight;
+      }
+      await inFlight.catch(() => {});
+      return this.getOrCreateSession(sessionId, chatJid, preambleInfo, sender);
     }
 
-    const result = await this.sessionFactory({
-      cwd: sessionDir,
-      agentDir: this.sharedAgentDir,
-      model: this.model,
-      thinkingLevel: this.thinkingLevel,
-      modelRuntime: this.modelRuntime,
-      resourceLoader,
-      tools: [
-        "read",
-        "write",
-        "edit",
-        "bash",
-        "grep",
-        "find",
-        "ls",
-        "sqlite_storage",
-        "schedule",
-        "send_file",
-        ...(this.chatHistoryStore ? ["chat_history"] : []),
-      ],
-      sessionManager,
-    });
+    const startEpoch = this.getEpoch(sessionId);
+    this.sessionChatJids.set(sessionId, chatJid);
 
-    const session = result.session;
-    this.liveSessions.set(sessionId, session);
-    return session;
+    const creationPromise = (async (): Promise<AgentSession> => {
+      const sessionDir = this.getSessionDir(sessionId);
+      const piSessionDir = path.join(sessionDir, "pi-session");
+      const metaPath = path.join(sessionDir, "meta.json");
+
+      await fs.mkdir(sessionDir, { recursive: true });
+      await fs.mkdir(piSessionDir, { recursive: true });
+      await fs.mkdir(path.join(sessionDir, "storage-backups"), { recursive: true });
+
+      // Write or update meta.json
+      let meta: any = null;
+      try {
+        const raw = await fs.readFile(metaPath, "utf8");
+        meta = JSON.parse(raw);
+        if (meta && meta.chatJid !== chatJid) {
+          meta.chatJid = chatJid;
+          await fs.writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8").catch(() => {});
+        }
+      } catch {
+        meta = {
+          sessionId,
+          chatJid,
+          createdAt: new Date().toISOString(),
+          model: {
+            id: this.model?.id,
+            provider: this.model?.provider,
+          },
+        };
+        await fs.writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8");
+      }
+
+      const defaultFactories = [
+        registerSqliteStorageTool(
+          path.join(sessionDir, "storage.sqlite"),
+          path.join(sessionDir, "storage-backups")
+        ),
+        createTimeAwareExtension({ timeZone: this.tz }),
+        createOpenDesignExtension({
+          baseUrl: this.opendesignBaseUrl,
+          models: this.model?.provider === "opendesign" ? [this.model] : undefined,
+        }),
+        createOllamaExtension({
+          baseUrl: this.ollamaHost,
+          models: this.model?.provider === "ollama" ? [this.model] : undefined,
+        }),
+      ];
+
+      if (this.schedulerEngine) {
+        defaultFactories.push(registerScheduleTool(sessionId, this.schedulerEngine));
+      }
+
+      const effectiveSender = sender || this.defaultSender;
+      if (effectiveSender) {
+        defaultFactories.push(registerSendFileTool(chatJid, sessionDir, effectiveSender));
+      }
+
+      if (this.chatHistoryStore) {
+        defaultFactories.push(
+          registerChatHistoryTool(chatJid, this.chatHistoryStore, this.tz, this.chatHistoryFetcher)
+        );
+      }
+
+      const customFactories = this.extensionFactories ? this.extensionFactories(sessionDir, sessionId) : [];
+      const factories = [...defaultFactories, ...customFactories];
+
+      const info: SessionPreambleInfo = {
+        chatJid,
+        sessionId,
+        isGroup: preambleInfo?.isGroup ?? false,
+        groupSubject: preambleInfo?.groupSubject,
+        groupDescription: preambleInfo?.groupDescription,
+        groupAdmins: preambleInfo?.groupAdmins,
+        participantCount: preambleInfo?.participantCount,
+      };
+
+      let preambleText: string;
+      if (this.formatPreamble) {
+        preambleText =
+          this.formatPreamble.length === 1
+            ? this.formatPreamble(info)
+            : this.formatPreamble(chatJid, sessionId);
+      } else {
+        preambleText = buildDefaultPreamble(info, this.tz, this.customSystemPrompt);
+      }
+
+      const resourceLoader = new DefaultResourceLoader({
+        cwd: sessionDir,
+        agentDir: this.sharedAgentDir,
+        appendSystemPromptOverride: (base) => [...base, preambleText],
+        extensionFactories: factories,
+      });
+
+      try {
+        await resourceLoader.reload();
+      } catch {
+        // safe fallback if sharedAgentDir is not yet populated
+      }
+
+      let sessionManager: SessionManager;
+      if (meta.piSessionFile && (await fs.access(meta.piSessionFile).then(() => true).catch(() => false))) {
+        sessionManager = SessionManager.open(meta.piSessionFile, piSessionDir);
+      } else {
+        const files = await fs.readdir(piSessionDir).catch(() => []);
+        const jsonlFiles = files.filter((f) => f.endsWith(".jsonl"));
+        if (jsonlFiles.length > 0) {
+          sessionManager = SessionManager.continueRecent(sessionDir, piSessionDir);
+        } else {
+          sessionManager = SessionManager.create(sessionDir, piSessionDir);
+        }
+      }
+
+      const currentSessionFile = sessionManager.getSessionFile();
+      if (currentSessionFile && meta.piSessionFile !== currentSessionFile) {
+        meta.piSessionFile = currentSessionFile;
+        await fs.writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8").catch(() => {});
+      }
+
+      const result = await this.sessionFactory({
+        cwd: sessionDir,
+        agentDir: this.sharedAgentDir,
+        model: this.model,
+        thinkingLevel: this.thinkingLevel,
+        modelRuntime: this.modelRuntime,
+        resourceLoader,
+        tools: [
+          "read",
+          "write",
+          "edit",
+          "bash",
+          "grep",
+          "find",
+          "ls",
+          "sqlite_storage",
+          "schedule",
+          "send_file",
+          ...(this.chatHistoryStore ? ["chat_history"] : []),
+        ],
+        sessionManager,
+      });
+
+      const session = result.session;
+      if (this.getEpoch(sessionId) !== startEpoch || this.sessionChatJids.get(sessionId) !== chatJid) {
+        try {
+          session.dispose();
+        } catch {
+          // ignore
+        }
+        throw new Error(`Session ${sessionId} disposed or rebound during initialization`);
+      }
+
+      this.liveSessions.set(sessionId, session);
+      return session;
+    })();
+
+    this.pendingCreations.set(sessionId, creationPromise);
+    try {
+      return await creationPromise;
+    } finally {
+      if (this.pendingCreations.get(sessionId) === creationPromise) {
+        this.pendingCreations.delete(sessionId);
+      }
+    }
   }
 
   async deliverMessage(
@@ -395,6 +454,7 @@ export class AgentSessionManager {
     messageKey?: any
   ): Promise<string | null> {
     this.compactionCoordinator?.cancelTimer(sessionId);
+    const enqueueEpoch = this.getEpoch(sessionId);
     const previous = this.sessionQueues.get(sessionId) || Promise.resolve();
 
     const currentTask = (async () => {
@@ -403,6 +463,9 @@ export class AgentSessionManager {
       } catch {
         // Ignore previous turn failure to avoid blocking subsequent turns
       }
+      if (this.getEpoch(sessionId) !== enqueueEpoch) {
+        return null;
+      }
       return this._executeDeliverMessage(
         sessionId,
         chatJid,
@@ -410,7 +473,8 @@ export class AgentSessionManager {
         waLink,
         images,
         preambleInfo,
-        messageKey
+        messageKey,
+        enqueueEpoch
       );
     })();
 
@@ -432,8 +496,12 @@ export class AgentSessionManager {
     waLink: WaLinkTransport,
     images?: ImageContent[],
     preambleInfo?: Partial<SessionPreambleInfo>,
-    messageKey?: any
+    messageKey?: any,
+    enqueueEpoch: number = this.getEpoch(sessionId)
   ): Promise<string | null> {
+    if (this.getEpoch(sessionId) !== enqueueEpoch) {
+      return null;
+    }
     if (messageKey && typeof (waLink as any).markAsRead === "function") {
       await (waLink as any).markAsRead(messageKey).catch(() => {});
     }
@@ -483,7 +551,19 @@ export class AgentSessionManager {
     let unsubscribe: (() => void) | undefined;
 
     try {
-      const session = await this.getOrCreateSession(sessionId, chatJid, preambleInfo, waLink as any);
+      let session: AgentSession;
+      try {
+        session = await this.getOrCreateSession(sessionId, chatJid, preambleInfo, waLink as any);
+      } catch (initErr) {
+        if (this.getEpoch(sessionId) !== enqueueEpoch) {
+          return null;
+        }
+        throw initErr;
+      }
+
+      if (this.getEpoch(sessionId) !== enqueueEpoch) {
+        return null;
+      }
 
       if (typeof (session as any).subscribe === "function") {
         unsubscribe = (session as any).subscribe(async (event: any) => {
@@ -569,6 +649,10 @@ export class AgentSessionManager {
 
       const reply = session.getLastAssistantText();
 
+      if (this.getEpoch(sessionId) !== enqueueEpoch) {
+        return null;
+      }
+
       const tokens = session.getContextUsage?.()?.tokens;
       if (typeof tokens === "number" && this.compactionCoordinator) {
         this.compactionCoordinator.recordTurnTokens(sessionId, tokens);
@@ -578,6 +662,9 @@ export class AgentSessionManager {
         const cleanReply = stripTimeAwareTags(reply);
         const chunks = chunkMessage(cleanReply, 4000);
         for (const chunk of chunks) {
+          if (this.getEpoch(sessionId) !== enqueueEpoch) {
+            return null;
+          }
           await waLink.sendMessage(chatJid, chunk);
         }
         return reply;
@@ -604,6 +691,7 @@ export class AgentSessionManager {
   }
 
   async runCompaction(sessionId: string, instructions: string): Promise<void> {
+    const enqueueEpoch = this.getEpoch(sessionId);
     const previous = this.sessionQueues.get(sessionId) || Promise.resolve();
 
     const task = (async () => {
@@ -612,10 +700,17 @@ export class AgentSessionManager {
       } catch {
         // ignore previous error
       }
+      if (this.getEpoch(sessionId) !== enqueueEpoch) {
+        return;
+      }
       const session = this.liveSessions.get(sessionId);
       if (session && typeof session.compact === "function") {
         try {
           await session.compact(instructions);
+          const newTokens = session.getContextUsage?.()?.tokens;
+          if (typeof newTokens === "number" && this.compactionCoordinator) {
+            this.compactionCoordinator.recordTurnTokens(sessionId, newTokens);
+          }
         } catch {
           // non-fatal
         }
@@ -662,10 +757,16 @@ export class AgentSessionManager {
         ? (session as any).getContextUsage()
         : null;
 
+    const isFallback = this.fallbackActiveSessions.has(sessionId);
+    const activeModel =
+      isFallback && this.fallbackModel
+        ? this.fallbackModel
+        : ((session as any).model ?? this.model);
+
     const lines: string[] = [
       "*Session Info*",
       `• ID: \`${sessionId}\``,
-      `• Model: \`${this.model?.provider || "unknown"}/${this.model?.id || "unknown"}\``,
+      `• Model: \`${activeModel?.provider || "unknown"}/${activeModel?.id || "unknown"}\`${isFallback ? " (fallback)" : ""}`,
       `• Timezone: \`${this.tz}\``,
       "",
       "*Messages*",
@@ -716,7 +817,10 @@ export class AgentSessionManager {
   }
 
   async disposeSession(sessionId: string): Promise<void> {
+    this.bumpEpoch(sessionId);
     this.compactionCoordinator?.cancelTimer(sessionId);
+    this.fallbackActiveSessions.delete(sessionId);
+    this.sessionChatJids.delete(sessionId);
     const session = this.liveSessions.get(sessionId);
     if (session) {
       this.liveSessions.delete(sessionId);
@@ -731,6 +835,7 @@ export class AgentSessionManager {
   async disposeAll(): Promise<void> {
     this.compactionCoordinator?.dispose();
     for (const [id, session] of this.liveSessions.entries()) {
+      this.bumpEpoch(id);
       try {
         session.dispose();
       } catch {
@@ -738,5 +843,7 @@ export class AgentSessionManager {
       }
     }
     this.liveSessions.clear();
+    this.fallbackActiveSessions.clear();
+    this.sessionChatJids.clear();
   }
 }

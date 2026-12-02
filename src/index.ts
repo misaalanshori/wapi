@@ -160,6 +160,9 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
       if (messageKey) {
         await waLink.markAsRead(messageKey);
       }
+      if (!registry.findActiveByChatJid(msg.chatJid)) {
+        chatHistoryBuffer.clear(msg.chatJid);
+      }
       await waLink.sendMessage(msg.chatJid, decision.text);
       return;
     }
