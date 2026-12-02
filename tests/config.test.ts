@@ -127,4 +127,35 @@ describe("loadConfig", () => {
     const configBind = loadConfig();
     expect(configBind.ollamaHost).toBe("http://host.docker.internal:11434");
   });
+
+  it("loads inbound message debounce config with defaults (enabled, 2000ms) and env overrides", () => {
+    process.env.SECRET_WORD = "secret";
+    process.env.PROVIDER = "mock";
+    process.env.PROVIDER_API_KEY = "key";
+    process.env.PROVIDER_MODEL_ID = "model";
+    delete process.env.MESSAGE_DEBOUNCE_ENABLED;
+    delete process.env.DEBOUNCE_ENABLED;
+    delete process.env.MESSAGE_DEBOUNCE_MS;
+    delete process.env.DEBOUNCE_MS;
+
+    const defaultConfig = loadConfig();
+    expect(defaultConfig.messageDebounceEnabled).toBe(true);
+    expect(defaultConfig.messageDebounceMs).toBe(2000);
+
+    process.env.MESSAGE_DEBOUNCE_MS = "1500";
+    const customMsConfig = loadConfig();
+    expect(customMsConfig.messageDebounceEnabled).toBe(true);
+    expect(customMsConfig.messageDebounceMs).toBe(1500);
+
+    for (const falsyVal of ["false", "0", "off"]) {
+      process.env.MESSAGE_DEBOUNCE_ENABLED = falsyVal;
+      expect(loadConfig().messageDebounceEnabled).toBe(false);
+    }
+
+    process.env.MESSAGE_DEBOUNCE_ENABLED = "true";
+    process.env.MESSAGE_DEBOUNCE_MS = "0";
+    const zeroMsConfig = loadConfig();
+    expect(zeroMsConfig.messageDebounceEnabled).toBe(false);
+    expect(zeroMsConfig.messageDebounceMs).toBe(0);
+  });
 });
