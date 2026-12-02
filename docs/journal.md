@@ -232,3 +232,8 @@
   - Updated `src/whatsapp-link.ts` disconnect logs to record `statusCode` explicitly.
   - Added regression suite `tests/regressions/bad-session-reconnect.regression.test.ts`.
 - Verified Playwright inside `wapi-wa-assistant-1`: caught revision mismatch between Python Playwright (`1.63.0` -> `chromium-1243`) and global Node Playwright (`1.64+` -> `chromium-1255`). Updated `Dockerfile` to also run `playwright install --with-deps chromium` and `chmod -R 777 /ms-playwright`, rebuilt, and confirmed both Python (`153.0.8010.12`) and Node (`159.0.8154.6`) launch Chromium cleanly.
+- Implemented persistent WhatsApp chat history archive & read-only `chat_history` tool via TDD:
+  - `src/chat-history-store.ts`: SQLite + FTS5 store (`wa-history.sqlite`) archiving incoming/synced/sent messages, with sanitized FTS5 + substring search, time-window `range` queries, `around` context lookup, oldest-key anchor tracking, and strict per-`chatJid` isolation.
+  - `src/chat-history-tool.ts`: Session-scoped `chat_history` tool (`search`, `range`, `around`, `backfill`) with timezone-aware `after`/`before` parsing, archive coverage bounds, passive-record framing, and 8000-char truncation cap.
+  - `src/whatsapp-link.ts`, `src/agent-session-manager.ts`, `src/index.ts`: Wired `messages.upsert`, `messaging-history.set`, and `fetchMessageHistory` into `ChatHistoryStore` and `AgentSessionManager`.
+  - All gates green: `check:types`, `vitest run` (47 files, 207 tests), `build`.
