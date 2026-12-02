@@ -138,6 +138,7 @@ Solves the problem of LLM providers dropping their 5-minute KV prompt cache betw
 - **100% Append-Only:** Compaction appends a `CompactionEntry` to the `.jsonl` transcript. Zero historical entries on disk are ever deleted.
 
 ### 9. Synchronization & Concurrency Hardening
+- **Inbound Message Debouncing & Coalescing (`MessageDebouncer`):** Rapid bursts of forwarded messages/images or simultaneous group `@mentions` within a configurable sliding window (`MESSAGE_DEBOUNCE_ENABLED=true`, `MESSAGE_DEBOUNCE_MS=2000`, capped by `maxWaitMs`) are coalesced in arrival order into a single cohesive turn, merging attachments and batching read receipts. Can be toggled off (`MESSAGE_DEBOUNCE_ENABLED=false`) or tuned per instance.
 - **Presence Heartbeat:** WhatsApp auto-cancels typing bubbles after 10–15 seconds. WAPI runs a 7-second heartbeat renewing `sendPresenceUpdate("composing")` throughout long LLM thinking and tool runs.
 - **Per-Session FIFO Queue:** Messages within the same chat execute strictly in sequential order, preventing race conditions or stale text extraction.
 - **Cross-Chat Parallelism:** Distinct WhatsApp chats run in parallel without blocking each other.

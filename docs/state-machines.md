@@ -16,6 +16,7 @@ This document catalogs every explicit and implicit state machine in WAPI, define
 | **SM-6** | Outbound Echo Suppression | Implicit | [echo-tracker.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/echo-tracker.ts) |
 | **SM-7** | Ambient Group Chatter Buffer | Implicit | [chat-history-buffer.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/chat-history-buffer.ts), [index.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/index.ts) |
 | **SM-8** | Group Metadata Cache | Implicit | [index.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/index.ts), [whatsapp-link.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/whatsapp-link.ts) |
+| **SM-9** | Inbound Message Debouncing & Coalescing | Implicit | [message-debouncer.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/message-debouncer.ts), [index.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/index.ts) |
 
 ---
 
@@ -213,6 +214,51 @@ stateDiagram-v2
 - **Files:** [index.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/index.ts#L432-L445), [whatsapp-link.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/whatsapp-link.ts#L311-L325)
 - **State Carrier:** `groupMetadataCache: Map<chatJid, GroupMetadataCacheEntry>` (5-minute TTL)
 - **States:** `Cold` -> `Fresh` (`expiresAt > now`) -> `Expired` (`expiresAt <= now`) / `Invalidated` (deleted via `onGroupUpdate` on `group-participants.update` / `groups.update`).
+
+---
+
+## SM-9: Inbound Message Debouncing & Coalescing
+
+### State Carrier
+- `MessageDebouncer`: `batches: Map<sessionId, PendingBatch>` where each `PendingBatch` stores `{ sessionId, chatJid, startedAt, lastActivityAt, items: SlotItem[], timer }` and each `SlotItem` transitions across `"pending" -> "ready" | "aborted"`.
+
+### States
+`Idle` (no entry for `sessionId`), `AwaitingMediaSlots` (at least one `pending` reserved slot; timer paused until media downloads resolve or abort), `DebounceWindowArmed` (all slots settled with at least one `ready` item; timer set for `min(lastActivityAt + debounceMs, startedAt + maxWaitMs) - now`), `Flushing` (batch removed from `batches`; coalesced prompt, images, and `messageKeys` dispatched to `deliverMessage`).
+
+### Invariants
+1. **Arrival-order slot reservation:** Slots are appended to `batch.items` via `reserve()` **before** awaiting async media downloads so earlier messages cannot be overtaken or excluded by later text messages.
+2. **No premature flush:** No timer fires while any slot in `batch.items` remains `"pending"`.
+3. **Bounded wait ceiling:** Continuous bursts cannot starve indefinitely; `delay` is capped at `startedAt + maxWaitMs`.
+4. **Pause / migration / shutdown finality:** `cancelSession()`, `cancelByChatJid()`, `/deinit-session`, and `cancelAll()` clear timers and drop pending batches so cancelled messages never trigger agent execution or mark-as-read calls.
+5. **Idle `/steer` ordering:** If a batch is waiting in the debounce window while the session is not streaming (`!isSessionStreaming`), `/steer` is enqueued after existing batch items rather than bypassing the buffer.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> AwaitingMediaSlots : "reserve() / download starts"
+    Idle --> DebounceWindowArmed : "enqueue() or immediate commit()"
+    AwaitingMediaSlots --> AwaitingMediaSlots : "another reserve() or commit() while pending > 0"
+    AwaitingMediaSlots --> DebounceWindowArmed : "last pending slot commits or aborts with >=1 ready item"
+    AwaitingMediaSlots --> Idle : "all slots abort() or cancel*()"
+    DebounceWindowArmed --> DebounceWindowArmed : "enqueue() / commit() slides timer (<= maxWaitMs)"
+    DebounceWindowArmed --> AwaitingMediaSlots : "new reserve() while media downloads"
+    DebounceWindowArmed --> Idle : "cancelSession() / cancelByChatJid() / cancelAll()"
+    DebounceWindowArmed --> Flushing : "timer fires -> delete batch -> onFlush()"
+    Flushing --> Idle : "deliverMessage dispatched"
+```
+
+### Transition Table
+| Current State | Event / Trigger | Guard | Next State | Side Effects |
+|---|---|---|---|---|
+| `Idle` | `reserve(sessionId, chatJid)` | `MESSAGE_DEBOUNCE_ENABLED` & `ms > 0` | `AwaitingMediaSlots` | Creates `PendingBatch`, appends `"pending"` slot, records `startedAt` |
+| `AwaitingMediaSlots` | `slot.commit(payload)` | Pending slots remain `> 0` | `AwaitingMediaSlots` | Marks slot `"ready"`, updates `lastActivityAt` |
+| `AwaitingMediaSlots` | `slot.commit(payload)` | Zero `"pending"` slots remain | `DebounceWindowArmed` | Arms timer for `min(debounceMs, remainingMaxWait)` |
+| `AwaitingMediaSlots` | `slot.abort()` | All slots are `"aborted"` | `Idle` | Clears batch from `batches` |
+| `DebounceWindowArmed` | New message `reserve()` | Same `chatJid` | `AwaitingMediaSlots` | Clears timer, appends `"pending"` slot |
+| `DebounceWindowArmed` | New message `enqueue()` | Same `chatJid` | `DebounceWindowArmed` | Appends `"ready"` slot, re-arms sliding timer (`<= maxWaitMs`) |
+| `DebounceWindowArmed` | Chat migrated (`chatJid` changed) | New `chatJid !== batch.chatJid` | Reset -> new batch | Cancels stale batch before creating new batch |
+| `AwaitingMediaSlots` / `DebounceWindowArmed` | `/deinit-session` / `cancel*()` | — | `Idle` | Clears timer, deletes batch |
+| `DebounceWindowArmed` | Debounce / `maxWaitMs` timer fires | Zero `"pending"` slots | `Flushing` -> `Idle` | Removes batch, invokes `onFlush(combinedPrompt, images, messageKeys)` |
 
 ---
 

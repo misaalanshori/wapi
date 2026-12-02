@@ -260,3 +260,11 @@
 - [x] Implemented session-scoped `registerSendMessageTool` (`src/send-message-tool.ts`) bound to active `chatJid` with `<TimeAware>` stripping, 4,000-char chunking, and per-chunk active-epoch fencing
 - [x] Wired `send_message` into `AgentSessionManager` (`src/agent-session-manager.ts`) with dynamic per-session sender resolution (surviving cold `/session` warmups), `defaultSender` fallback in `src/index.ts`, progress bubble previews, and verbatim end-of-turn duplicate suppression
 - [x] Unit & regression suites (`tests/send-message-tool.test.ts`, `tests/regressions/send-message.regression.test.ts`), all gates green (53 files, 235 tests)
+
+---
+
+## Inbound Message Debouncing & Coalescing (`MessageDebouncer`)
+- [x] Added env configuration (`MESSAGE_DEBOUNCE_ENABLED`, default `true`; `MESSAGE_DEBOUNCE_MS`, default `2000`) in `src/config.ts`, `docker-compose.yml`, `.env.example`, and local `.env`
+- [x] Implemented `MessageDebouncer` & `formatCoalescedPrompts` (`src/message-debouncer.ts`) with ordered `reserve()`/`commit()`/`abort()` slots for async media downloads, sliding window + bounded `maxWaitMs`, and pause/shutdown cancellation
+- [x] Wired debouncing into `createInboundMessageHandler` and `main()` (`src/index.ts`), plus `AgentSessionManager.isSessionStreaming` for idle `/steer` coalescing; documented as SM-9 in `docs/state-machines.md`
+- [x] Unit & regression suites (`tests/config.test.ts`, `tests/message-debouncer.test.ts`, `tests/regressions/message-debounce.regression.test.ts`), all gates green (55 files, 247 tests)
