@@ -14,8 +14,298 @@ import { AgentSessionManager, type ImageContent } from "./agent-session-manager.
 import { SchedulerEngine } from "./scheduler-engine.js";
 import { MediaManager } from "./media-manager.js";
 import { isMessageAddressed } from "./addressing-gate.js";
-import { formatUserPromptWithAttribution, unwrapMessageContent } from "./message-extractor.js";
+import { formatUserPromptWithAttribution, unwrapMessageContent, type ExtractedMessage } from "./message-extractor.js";
 import { ChatHistoryBuffer } from "./chat-history-buffer.js";
+
+export interface GroupMetadataCacheEntry {
+  count: number;
+  subject?: string;
+  description?: string;
+  admins?: string[];
+  expiresAt: number;
+}
+
+export interface InboundMessageHandlerDeps {
+  logger: pino.Logger;
+  registry: SessionRegistry;
+  gatekeeper: SessionGatekeeper;
+  agentManager: AgentSessionManager;
+  waLink: Pick<
+    WhatsAppLink,
+    | "getBotUserJid"
+    | "getBotLid"
+    | "getBotJids"
+    | "registerParticipants"
+    | "sendMessage"
+    | "sendPresenceUpdate"
+    | "markAsRead"
+  >;
+  mediaManager: Pick<MediaManager, "downloadAndSaveImage" | "downloadAndSaveDocument">;
+  chatHistoryBuffer: ChatHistoryBuffer;
+  groupMetadataCache: Map<string, GroupMetadataCacheEntry>;
+}
+
+/**
+ * Creates the inbound WhatsApp message router enforcing addressing, gatekeeping,
+ * context enrichment, and read-receipt emission only for messages the bot/agent reads.
+ */
+export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
+  const {
+    logger,
+    registry,
+    gatekeeper,
+    agentManager,
+    waLink,
+    mediaManager,
+    chatHistoryBuffer,
+    groupMetadataCache,
+  } = deps;
+
+  return async (msg: ExtractedMessage, sock: any): Promise<void> => {
+    const isGroup = Boolean(isJidGroup(msg.chatJid));
+    let participantCount = 2;
+    let groupSubject: string | undefined;
+    let groupDescription: string | undefined;
+    let groupAdmins: string[] | undefined;
+
+    if (isGroup) {
+      const cached = groupMetadataCache.get(msg.chatJid);
+      const now = Date.now();
+      if (cached && cached.expiresAt > now) {
+        participantCount = cached.count;
+        groupSubject = cached.subject;
+        groupDescription = cached.description;
+        groupAdmins = cached.admins;
+      } else {
+        try {
+          const meta = await sock.groupMetadata(msg.chatJid);
+          participantCount = meta.participants?.length ?? 3;
+          groupSubject = meta.subject;
+          groupDescription = meta.desc ? meta.desc.toString() : undefined;
+          groupAdmins = meta.participants
+            ?.filter((p: any) => p.admin)
+            ?.map((p: any) => p.id.split("@")[0].split(":")[0])
+            ?.map((pn: string) => `+${pn}`);
+          if (Array.isArray(meta.participants)) {
+            waLink.registerParticipants(msg.chatJid, meta.participants.map((p: any) => p.id));
+          }
+          groupMetadataCache.set(msg.chatJid, {
+            count: participantCount,
+            subject: groupSubject,
+            description: groupDescription,
+            admins: groupAdmins,
+            expiresAt: now + 300_000,
+          });
+        } catch (err) {
+          logger.debug({ err, chatJid: msg.chatJid }, "Could not fetch group metadata; defaulting count to 3");
+          participantCount = 3;
+        }
+      }
+    }
+
+    const isInitAttempt = /^(?:@\S+\s+)?\/init-session\b/i.test(msg.text.trim());
+    const addressed =
+      isInitAttempt ||
+      isMessageAddressed({
+        chatJid: msg.chatJid,
+        isGroup,
+        participantCount,
+        mentionedJids: msg.mentionedJids,
+        quotedParticipant: msg.quoted?.participant,
+        botJid: waLink.getBotUserJid(),
+        botLid: waLink.getBotLid(),
+        botJids: waLink.getBotJids(),
+        text: msg.text,
+      });
+
+    if (!addressed) {
+      if (isGroup && registry.findActiveByChatJid(msg.chatJid) && msg.text) {
+        let replyTo: { author?: string; text?: string } | undefined;
+        if (msg.quoted) {
+          replyTo = {
+            author: msg.quoted.phone || (msg.quoted.lid ? `@${msg.quoted.lid}` : msg.quoted.participant),
+            text: msg.quoted.text,
+          };
+        }
+        chatHistoryBuffer.push(msg.chatJid, {
+          senderName: msg.senderName,
+          senderPhone: msg.senderPhone,
+          senderLid: msg.senderLid,
+          text: msg.text,
+          replyTo,
+        });
+      }
+      logger.debug({ chat: msg.chatJid }, "Message not addressed to assistant; dropped");
+      return;
+    }
+
+    const decision = await gatekeeper.handleMessage({
+      chatJid: msg.chatJid,
+      senderJid: msg.senderJid,
+      text: msg.text,
+      kind: msg.kind,
+      rawMessage: msg.rawMessage,
+      mediaInfo: msg.mediaInfo,
+    });
+
+    if (decision.type === "drop") {
+      logger.debug({ chat: msg.chatJid }, "Gatekeeper dropped message");
+      return;
+    }
+
+    const messageKey = msg.rawMessage?.key;
+
+    if (decision.type === "reply") {
+      if (messageKey) {
+        await waLink.markAsRead(messageKey);
+      }
+      await waLink.sendMessage(msg.chatJid, decision.text);
+      return;
+    }
+
+    if (decision.type === "steer") {
+      try {
+        const steered = await agentManager.steerSession(
+          decision.sessionId,
+          msg.chatJid,
+          decision.text,
+          waLink as any,
+          messageKey
+        );
+        if (steered) {
+          await waLink.sendMessage(msg.chatJid, `Steering active turn: "${decision.text}"`);
+        }
+      } catch (err) {
+        logger.error({ err, sessionId: decision.sessionId }, "Error steering agent session");
+      }
+      return;
+    }
+
+    if (decision.type === "forward") {
+      try {
+        let images: ImageContent[] | undefined;
+        let promptText = decision.text;
+
+        if (decision.kind === "image" && decision.rawMessage) {
+          try {
+            const saved = await mediaManager.downloadAndSaveImage(
+              decision.sessionId,
+              decision.rawMessage,
+              sock
+            );
+            images = [
+              {
+                type: "image",
+                data: saved.base64Data,
+                mimeType: saved.mimeType,
+              },
+            ];
+            const imgNotice = `[Attached Image: "${saved.fileName}" saved at "${saved.filePath}"]`;
+            promptText = promptText && promptText !== "[User sent an image]"
+              ? `${imgNotice}\n${promptText}`
+              : imgNotice;
+          } catch (mediaErr) {
+            logger.error({ err: mediaErr, sessionId: decision.sessionId }, "Failed to download image message");
+            if (messageKey) {
+              await waLink.markAsRead(messageKey);
+            }
+            await waLink.sendMessage(msg.chatJid, "Failed to download image. Please try sending it again.");
+            return;
+          }
+        }
+
+        // If current message has no image, but quotes an image or sticker, download quoted media
+        const quotedUnwrapped = unwrapMessageContent(msg.quoted?.rawMessage?.message);
+        const hasQuotedMedia = Boolean(
+          quotedUnwrapped?.imageMessage || quotedUnwrapped?.stickerMessage
+        );
+        if (!images && hasQuotedMedia && msg.quoted?.rawMessage) {
+          try {
+            const saved = await mediaManager.downloadAndSaveImage(
+              decision.sessionId,
+              msg.quoted.rawMessage,
+              sock
+            );
+            images = [
+              {
+                type: "image",
+                data: saved.base64Data,
+                mimeType: saved.mimeType,
+              },
+            ];
+            const quotedImgNotice = `[Quoted Image: "${saved.fileName}" saved at "${saved.filePath}"]`;
+            promptText = `${quotedImgNotice}\n${promptText}`;
+          } catch (mediaErr) {
+            logger.debug(
+              { err: mediaErr, sessionId: decision.sessionId },
+              "Could not download quoted media; proceeding with text prompt"
+            );
+          }
+        }
+
+        if (decision.kind === "document" && decision.rawMessage) {
+          try {
+            const saved = await mediaManager.downloadAndSaveDocument(
+              decision.sessionId,
+              decision.rawMessage,
+              sock
+            );
+            const sizeKb = Math.round(saved.sizeBytes / 1024);
+            const docNotice = `[Attached Document: "${saved.fileName}" saved at "${saved.filePath}" (${sizeKb} KB, mime: ${saved.mimeType})]`;
+            promptText = promptText ? `${docNotice}\n${promptText}` : docNotice;
+          } catch (mediaErr) {
+            logger.error({ err: mediaErr, sessionId: decision.sessionId }, "Failed to download document message");
+            if (messageKey) {
+              await waLink.markAsRead(messageKey);
+            }
+            await waLink.sendMessage(msg.chatJid, "Failed to download document. Please try sending it again.");
+            return;
+          }
+        }
+
+        // If current message quotes a document, download the quoted document for the agent
+        if (quotedUnwrapped?.documentMessage && msg.quoted?.rawMessage) {
+          try {
+            const saved = await mediaManager.downloadAndSaveDocument(
+              decision.sessionId,
+              msg.quoted.rawMessage,
+              sock
+            );
+            const sizeKb = Math.round(saved.sizeBytes / 1024);
+            const quotedDocNotice = `[Quoted Document: "${saved.fileName}" saved at "${saved.filePath}" (${sizeKb} KB, mime: ${saved.mimeType})]`;
+            promptText = `${quotedDocNotice}\n${promptText}`;
+          } catch (mediaErr) {
+            logger.debug({ err: mediaErr, sessionId: decision.sessionId }, "Could not download quoted document");
+          }
+        }
+
+        const ambientContext = isGroup ? chatHistoryBuffer.flushFormattedContext(msg.chatJid) : undefined;
+
+        const attributedPrompt = formatUserPromptWithAttribution({
+          text: promptText,
+          senderName: msg.senderName,
+          senderPhone: msg.senderPhone,
+          isGroup,
+          groupSubject,
+          quoted: msg.quoted,
+          ambientContext,
+        });
+
+        await agentManager.deliverMessage(
+          decision.sessionId,
+          msg.chatJid,
+          attributedPrompt,
+          waLink as any,
+          images,
+          { isGroup, groupSubject, groupDescription, groupAdmins, participantCount },
+          messageKey
+        );
+      } catch (err) {
+        logger.error({ err, sessionId: decision.sessionId }, "Error delivering message to agent");
+      }
+    }
+  };
+}
 
 export async function main() {
   const config = loadConfig();
@@ -133,16 +423,9 @@ export async function main() {
   const chatHistoryBuffer = new ChatHistoryBuffer(15);
 
   // Group metadata cache (5 min TTL)
-  const groupMetadataCache = new Map<
-    string,
-    {
-      count: number;
-      subject?: string;
-      description?: string;
-      admins?: string[];
-      expiresAt: number;
-    }
-  >();
+  const groupMetadataCache = new Map<string, GroupMetadataCacheEntry>();
+
+  let inboundHandler: (msg: ExtractedMessage, sock: any) => Promise<void>;
 
   waLink = new WhatsAppLink({
     authDir,
@@ -152,238 +435,19 @@ export async function main() {
       groupMetadataCache.delete(chatJid);
       logger.debug({ chatJid }, "Invalidated group metadata cache on group update");
     },
-    onMessage: async (msg, sock) => {
-      const isGroup = Boolean(isJidGroup(msg.chatJid));
-      let participantCount = 2;
-      let groupSubject: string | undefined;
-      let groupDescription: string | undefined;
-      let groupAdmins: string[] | undefined;
-
-      if (isGroup) {
-        const cached = groupMetadataCache.get(msg.chatJid);
-        const now = Date.now();
-        if (cached && cached.expiresAt > now) {
-          participantCount = cached.count;
-          groupSubject = cached.subject;
-          groupDescription = cached.description;
-          groupAdmins = cached.admins;
-        } else {
-          try {
-            const meta = await sock.groupMetadata(msg.chatJid);
-            participantCount = meta.participants?.length ?? 3;
-            groupSubject = meta.subject;
-            groupDescription = meta.desc ? meta.desc.toString() : undefined;
-            groupAdmins = meta.participants
-              ?.filter((p: any) => p.admin)
-              ?.map((p: any) => p.id.split("@")[0].split(":")[0])
-              ?.map((pn: string) => `+${pn}`);
-            if (Array.isArray(meta.participants)) {
-              waLink.registerParticipants(msg.chatJid, meta.participants.map((p: any) => p.id));
-            }
-            groupMetadataCache.set(msg.chatJid, {
-              count: participantCount,
-              subject: groupSubject,
-              description: groupDescription,
-              admins: groupAdmins,
-              expiresAt: now + 300_000,
-            });
-          } catch (err) {
-            logger.debug({ err, chatJid: msg.chatJid }, "Could not fetch group metadata; defaulting count to 3");
-            participantCount = 3;
-          }
-        }
-      }
-
-      const isInitAttempt = /^(?:@\S+\s+)?\/init-session\b/i.test(msg.text.trim());
-      const addressed =
-        isInitAttempt ||
-        isMessageAddressed({
-          chatJid: msg.chatJid,
-          isGroup,
-          participantCount,
-          mentionedJids: msg.mentionedJids,
-          quotedParticipant: msg.quoted?.participant,
-          botJid: waLink.getBotUserJid(),
-          botLid: waLink.getBotLid(),
-          botJids: waLink.getBotJids(),
-          text: msg.text,
-        });
-
-      if (!addressed) {
-        if (isGroup && registry.findActiveByChatJid(msg.chatJid) && msg.text) {
-          let replyTo: { author?: string; text?: string } | undefined;
-          if (msg.quoted) {
-            replyTo = {
-              author: msg.quoted.phone || (msg.quoted.lid ? `@${msg.quoted.lid}` : msg.quoted.participant),
-              text: msg.quoted.text,
-            };
-          }
-          chatHistoryBuffer.push(msg.chatJid, {
-            senderName: msg.senderName,
-            senderPhone: msg.senderPhone,
-            senderLid: msg.senderLid,
-            text: msg.text,
-            replyTo,
-          });
-        }
-        logger.debug({ chat: msg.chatJid }, "Message not addressed to assistant; dropped");
-        return;
-      }
-
-      const decision = await gatekeeper.handleMessage({
-        chatJid: msg.chatJid,
-        senderJid: msg.senderJid,
-        text: msg.text,
-        kind: msg.kind,
-        rawMessage: msg.rawMessage,
-        mediaInfo: msg.mediaInfo,
-      });
-
-      if (decision.type === "drop") {
-        logger.debug({ chat: msg.chatJid }, "Gatekeeper dropped message");
-        return;
-      }
-
-      if (decision.type === "reply") {
-        await waLink.sendMessage(msg.chatJid, decision.text);
-        return;
-      }
-
-      if (decision.type === "steer") {
-        try {
-          const steered = await agentManager.steerSession(
-            decision.sessionId,
-            msg.chatJid,
-            decision.text,
-            waLink
-          );
-          if (steered) {
-            await waLink.sendMessage(msg.chatJid, `Steering active turn: "${decision.text}"`);
-          }
-        } catch (err) {
-          logger.error({ err, sessionId: decision.sessionId }, "Error steering agent session");
-        }
-        return;
-      }
-
-      if (decision.type === "forward") {
-        try {
-          let images: ImageContent[] | undefined;
-          let promptText = decision.text;
-
-          if (decision.kind === "image" && decision.rawMessage) {
-            try {
-              const saved = await mediaManager.downloadAndSaveImage(
-                decision.sessionId,
-                decision.rawMessage,
-                sock
-              );
-              images = [
-                {
-                  type: "image",
-                  data: saved.base64Data,
-                  mimeType: saved.mimeType,
-                },
-              ];
-              const imgNotice = `[Attached Image: "${saved.fileName}" saved at "${saved.filePath}"]`;
-              promptText = promptText && promptText !== "[User sent an image]"
-                ? `${imgNotice}\n${promptText}`
-                : imgNotice;
-            } catch (mediaErr) {
-              logger.error({ err: mediaErr, sessionId: decision.sessionId }, "Failed to download image message");
-              await waLink.sendMessage(msg.chatJid, "Failed to download image. Please try sending it again.");
-              return;
-            }
-          }
-
-          // If current message has no image, but quotes an image or sticker, download quoted media
-          const quotedUnwrapped = unwrapMessageContent(msg.quoted?.rawMessage?.message);
-          const hasQuotedMedia = Boolean(
-            quotedUnwrapped?.imageMessage || quotedUnwrapped?.stickerMessage
-          );
-          if (!images && hasQuotedMedia && msg.quoted?.rawMessage) {
-            try {
-              const saved = await mediaManager.downloadAndSaveImage(
-                decision.sessionId,
-                msg.quoted.rawMessage,
-                sock
-              );
-              images = [
-                {
-                  type: "image",
-                  data: saved.base64Data,
-                  mimeType: saved.mimeType,
-                },
-              ];
-              const quotedImgNotice = `[Quoted Image: "${saved.fileName}" saved at "${saved.filePath}"]`;
-              promptText = `${quotedImgNotice}\n${promptText}`;
-            } catch (mediaErr) {
-              logger.debug(
-                { err: mediaErr, sessionId: decision.sessionId },
-                "Could not download quoted media; proceeding with text prompt"
-              );
-            }
-          }
-
-          if (decision.kind === "document" && decision.rawMessage) {
-            try {
-              const saved = await mediaManager.downloadAndSaveDocument(
-                decision.sessionId,
-                decision.rawMessage,
-                sock
-              );
-              const sizeKb = Math.round(saved.sizeBytes / 1024);
-              const docNotice = `[Attached Document: "${saved.fileName}" saved at "${saved.filePath}" (${sizeKb} KB, mime: ${saved.mimeType})]`;
-              promptText = promptText ? `${docNotice}\n${promptText}` : docNotice;
-            } catch (mediaErr) {
-              logger.error({ err: mediaErr, sessionId: decision.sessionId }, "Failed to download document message");
-              await waLink.sendMessage(msg.chatJid, "Failed to download document. Please try sending it again.");
-              return;
-            }
-          }
-
-          // If current message quotes a document, download the quoted document for the agent
-          if (quotedUnwrapped?.documentMessage && msg.quoted?.rawMessage) {
-            try {
-              const saved = await mediaManager.downloadAndSaveDocument(
-                decision.sessionId,
-                msg.quoted.rawMessage,
-                sock
-              );
-              const sizeKb = Math.round(saved.sizeBytes / 1024);
-              const quotedDocNotice = `[Quoted Document: "${saved.fileName}" saved at "${saved.filePath}" (${sizeKb} KB, mime: ${saved.mimeType})]`;
-              promptText = `${quotedDocNotice}\n${promptText}`;
-            } catch (mediaErr) {
-              logger.debug({ err: mediaErr, sessionId: decision.sessionId }, "Could not download quoted document");
-            }
-          }
-
-          const ambientContext = isGroup ? chatHistoryBuffer.flushFormattedContext(msg.chatJid) : undefined;
-
-          const attributedPrompt = formatUserPromptWithAttribution({
-            text: promptText,
-            senderName: msg.senderName,
-            senderPhone: msg.senderPhone,
-            isGroup,
-            groupSubject,
-            quoted: msg.quoted,
-            ambientContext,
-          });
-
-          await agentManager.deliverMessage(
-            decision.sessionId,
-            msg.chatJid,
-            attributedPrompt,
-            waLink,
-            images,
-            { isGroup, groupSubject, groupDescription, groupAdmins, participantCount }
-          );
-        } catch (err) {
-          logger.error({ err, sessionId: decision.sessionId }, "Error delivering message to agent");
-        }
-      }
-    },
+    onMessage: (msg, sock) => inboundHandler(msg, sock),
     qrHttpPort: config.qrHttpPort,
+  });
+
+  inboundHandler = createInboundMessageHandler({
+    logger,
+    registry,
+    gatekeeper,
+    agentManager,
+    waLink,
+    mediaManager,
+    chatHistoryBuffer,
+    groupMetadataCache,
   });
 
   const shutdown = async (signal: string) => {
