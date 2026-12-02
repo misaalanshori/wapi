@@ -24,7 +24,7 @@ export function getDisconnectAction(
     };
   }
 
-  if (statusCode === DisconnectReason.loggedOut || statusCode === DisconnectReason.badSession) {
+  if (statusCode === DisconnectReason.loggedOut) {
     return {
       action: DisconnectAction.WipeAndRepair,
       backoffMs: 0,
