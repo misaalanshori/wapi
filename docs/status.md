@@ -268,3 +268,12 @@
 - [x] Implemented `MessageDebouncer` & `formatCoalescedPrompts` (`src/message-debouncer.ts`) with ordered `reserve()`/`commit()`/`abort()` slots for async media downloads, sliding window + bounded `maxWaitMs`, and pause/shutdown cancellation
 - [x] Wired debouncing into `createInboundMessageHandler` and `main()` (`src/index.ts`), plus `AgentSessionManager.isSessionStreaming` for idle `/steer` coalescing; documented as SM-9 in `docs/state-machines.md`
 - [x] Unit & regression suites (`tests/config.test.ts`, `tests/message-debouncer.test.ts`, `tests/regressions/message-debounce.regression.test.ts`), all gates green (55 files, 247 tests)
+
+---
+
+## Programmatic Self-Triggering Hooks (`hook`, `HookEngine`, `wapi-hook`)
+- [x] Added per-session `HooksDatabase` (`src/hooks-db.ts`) and loopback HTTP `HookEngine` (`src/hook-engine.ts`) with `once`/`persistent` modes, atomic single-fire mutual exclusion, persistent cooldowns, `notifyOnTimeout` dead-man alerts, large-payload file spill, and paused-session `(catch-up)` queueing
+- [x] Added `HOOK_PORT` (`18790`), `MAX_HOOKS_PER_SESSION` (`25`), `MIN_HOOK_COOLDOWN_SECONDS` (`15`), and `DEFAULT_HOOK_TTL_SECONDS` (`86400`) in `src/config.ts`, `docker-compose.yml`, and `.env.example`
+- [x] Implemented Pi `hook` tool (`src/hook-tool.ts`), crash-safe `/usr/local/bin/wapi-hook` container CLI (`scripts/wapi-hook` + `Dockerfile`), and bundled skill (`pi-agent-home/skills/hooks/SKILL.md`)
+- [x] Wired `hookEngine` into `AgentSessionManager` (`tools`, preamble, `/session` summary, progress preview) and `src/index.ts` (`start`, `stop`, `catchUpSession`); documented **SM-10** in `docs/state-machines.md`
+- [x] Unit & regression suites (`tests/config.test.ts`, `tests/hooks-db.test.ts`, `tests/hook-engine.test.ts`, `tests/hook-tool.test.ts`, `tests/regressions/hooks.regression.test.ts`), all gates green (59 files, 269 tests)
