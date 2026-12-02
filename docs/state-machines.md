@@ -221,16 +221,16 @@ stateDiagram-v2
 ### Issue 1 (P0): `SchedulerEngine` Drops Paused One-Shot Reminders, Allows Concurrent `tick()`, & Resurrects After `stop()`
 - **Defect 1.1 — Silent permanent loss of paused one-shot schedules:**
   - *Evidence:* [scheduler-engine.ts:316-335](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/scheduler-engine.ts#L316-L335)
-  - *Reachability:* A `once` schedule is created, then `/deinit-session` pauses the session. When `nextFireAt` arrives, `tick()` sets `isActive = false` (line 317), skips `onFire`, and unconditionally executes `db.markFired(sched.id, ..., null)` at line 334, setting `enabled = 0`. Subsequent `catchUpSession()` on resume reads only `enabled = 1` rows and never fires the missed task.
-  - *Status:* Open
+  - *Reachability:* A `once` schedule is created, then `/deinit-session` pauses the session. When `nextFireAt` arrives, `tick()` sets `isActive = false`, skips `onFire`, and unconditionally executed `db.markFired(sched.id, ..., null)`, setting `enabled = 0`. Subsequent `catchUpSession()` on resume read only `enabled = 1` rows and never fired the missed task.
+  - *Status:* **Fixed** — paused `once` schedules keep `enabled = 1` in SQLite; verified in [scheduler-state-machine.regression.test.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/tests/regressions/scheduler-state-machine.regression.test.ts).
 - **Defect 1.2 — `tick()` re-entrancy & `catchUpSession()` duplicate firing:**
   - *Evidence:* [scheduler-engine.ts:284-360](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/scheduler-engine.ts#L284-L360), [230-282](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/scheduler-engine.ts#L230-L282)
-  - *Reachability:* `tick()` clears `this.timer = null` (line 297) and `await`s `this.onFire(...)` (lines 322-327) before calling `db.markFired` (lines 334/342). If `createSchedule`/`cancelSchedule`/`catchUpSession` calls `armTimer()` during that `await`, `armTimer()` sees `this.timer === null` and spawns a concurrent `tick()`, while `catchUpSession()` still sees `enabled = 1` in SQLite and fires the in-flight job twice.
-  - *Status:* Open
+  - *Reachability:* `tick()` cleared `this.timer = null` and `await`ed `this.onFire(...)` before calling `db.markFired`. Calls to `armTimer()` during `await onFire` launched concurrent `tick()` loops, while `catchUpSession()` saw `enabled = 1` in SQLite and fired the in-flight job twice.
+  - *Status:* **Fixed** — serialized `tick()` via `isTicking`/`needsRetick`, added `inFlightKeys` deduplication across `tick()` and `catchUpSession()`, and committed `db.markFired` before `await onFire(...)`; verified in [scheduler-state-machine.regression.test.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/tests/regressions/scheduler-state-machine.regression.test.ts).
 - **Defect 1.3 — Post-`stop()` timer resurrection & missing `(catch-up)` tag on startup:**
   - *Evidence:* [scheduler-engine.ts:100-125, 320, 344-369](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/src/scheduler-engine.ts#L100-L125)
-  - *Reachability:* Calling `stop()` while `tick()` awaits `onFire()` is undone when `tick()` resumes and pushes recurring jobs onto `heap` and calls `armTimer()`. Overdue one-shot jobs loaded by `loadSessionSchedules()` fire via `tick()` without `(catch-up)` in the prompt.
-  - *Status:* Open
+  - *Reachability:* Calling `stop()` while `tick()` awaited `onFire()` was undone when `tick()` resumed and pushed recurring jobs onto `heap` and called `armTimer()`. Overdue one-shot jobs loaded by `loadSessionSchedules()` fired via `tick()` without `(catch-up)` in the prompt.
+  - *Status:* **Fixed** — gated `heap`/`armTimer()`/`tick()` on `isStopped` and tagged overdue `loadSessionSchedules()` one-shots with `catchUp: true`; verified in [scheduler-state-machine.regression.test.ts](file:///c:/Users/misapw/Documents/gits/personal_assistant/wapi/tests/regressions/scheduler-state-machine.regression.test.ts).
 
 ### Issue 2 (P0): Session Lifecycle Split-Brain, Duplicate Active Sessions, Post-Pause Resurrection, & Double Creation
 - **Defect 2.1 — Cross-chat migration split-brain & isolation breach:**

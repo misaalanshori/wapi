@@ -25,6 +25,7 @@ interface HeapItem {
   sessionId: string;
   scheduleId: string;
   nextFireAt: number;
+  catchUp?: boolean;
 }
 
 export class SchedulerEngine {
@@ -38,6 +39,10 @@ export class SchedulerEngine {
   private heap: HeapItem[] = [];
   private timer: NodeJS.Timeout | null = null;
   private isRunning = false;
+  private isStopped = false;
+  private isTicking = false;
+  private needsRetick = false;
+  private readonly inFlightKeys = new Set<string>();
 
   constructor(options: SchedulerEngineOptions) {
     this.dataDir = options.dataDir;
@@ -67,6 +72,7 @@ export class SchedulerEngine {
   }
 
   async start(): Promise<void> {
+    this.isStopped = false;
     this.isRunning = true;
     const sessionsDir = path.join(this.dataDir, "sessions");
     try {
@@ -121,6 +127,7 @@ export class SchedulerEngine {
           sessionId,
           scheduleId: rec.id,
           nextFireAt: fireAtMs,
+          catchUp: rec.kind === "once" && fireAtMs <= now,
         });
       }
     } finally {
@@ -237,6 +244,13 @@ export class SchedulerEngine {
 
       for (const rec of records) {
         const fireAtMs = new Date(rec.nextFireAt).getTime();
+        const flightKey = `${sessionId}:${rec.id}`;
+        if (this.inFlightKeys.has(flightKey)) {
+          continue;
+        }
+        if (this.isTicking && this.heap.some((i) => i.sessionId === sessionId && i.scheduleId === rec.id)) {
+          continue;
+        }
 
         if (rec.kind === "once" && fireAtMs <= now) {
           const formattedPrompt = `[Scheduled task "${rec.label || rec.id}" fired at ${new Date().toISOString()} (catch-up)] ${rec.prompt}`;
@@ -246,12 +260,17 @@ export class SchedulerEngine {
             (i) => !(i.sessionId === sessionId && i.scheduleId === rec.id)
           );
 
-          await this.onFire({
-            sessionId,
-            chatJid: session.chatJid,
-            scheduleId: rec.id,
-            prompt: formattedPrompt,
-          });
+          this.inFlightKeys.add(flightKey);
+          try {
+            await this.onFire({
+              sessionId,
+              chatJid: session.chatJid,
+              scheduleId: rec.id,
+              prompt: formattedPrompt,
+            });
+          } finally {
+            this.inFlightKeys.delete(flightKey);
+          }
         } else if (rec.kind === "recurring" && fireAtMs <= now && rec.cronExpr) {
           try {
             const parser = CronExpressionParser.parse(rec.cronExpr, {
@@ -264,18 +283,22 @@ export class SchedulerEngine {
             this.heap = this.heap.filter(
               (i) => !(i.sessionId === sessionId && i.scheduleId === rec.id)
             );
-            this.heap.push({
-              sessionId,
-              scheduleId: rec.id,
-              nextFireAt: nextDate.getTime(),
-            });
+            if (!this.isStopped) {
+              this.heap.push({
+                sessionId,
+                scheduleId: rec.id,
+                nextFireAt: nextDate.getTime(),
+              });
+            }
           } catch {
             // ignore
           }
         }
       }
 
-      this.armTimer();
+      if (!this.isStopped) {
+        this.armTimer();
+      }
     } finally {
       db.close();
     }
@@ -287,6 +310,13 @@ export class SchedulerEngine {
       this.timer = null;
     }
 
+    if (this.isStopped) return;
+
+    if (this.isTicking) {
+      this.needsRetick = true;
+      return;
+    }
+
     if (this.heap.length === 0) return;
 
     this.heap.sort((a, b) => a.nextFireAt - b.nextFireAt);
@@ -295,72 +325,125 @@ export class SchedulerEngine {
 
     this.timer = setTimeout(() => {
       this.timer = null;
-      this.tick();
+      void this.tick();
     }, delay);
   }
 
   private async tick(): Promise<void> {
-    const now = Date.now();
-    this.heap.sort((a, b) => a.nextFireAt - b.nextFireAt);
+    if (this.isStopped) return;
+    if (this.isTicking) {
+      this.needsRetick = true;
+      return;
+    }
 
-    while (this.heap.length > 0 && this.heap[0].nextFireAt <= now) {
-      const item = this.heap.shift()!;
-      const db = this.getSessionDb(item.sessionId);
+    this.isTicking = true;
+    this.needsRetick = false;
 
-      try {
-        const sched = db.getSchedule(item.scheduleId);
-        if (!sched || sched.enabled === 0) {
+    try {
+      while (!this.isStopped && this.heap.length > 0) {
+        const now = Date.now();
+        this.heap.sort((a, b) => a.nextFireAt - b.nextFireAt);
+        if (this.heap[0].nextFireAt > now) {
+          break;
+        }
+
+        const item = this.heap.shift()!;
+        const flightKey = `${item.sessionId}:${item.scheduleId}`;
+        if (this.inFlightKeys.has(flightKey)) {
           continue;
         }
 
-        const session = this.registry.findById(item.sessionId);
-        const isActive = session && session.status === "active";
+        let sched: ScheduleRecord | null = null;
+        let chatJid = "";
+        let shouldFire = false;
+        let formattedPrompt = "";
+        let nextRecurringFireAt: number | null = null;
 
-        if (isActive) {
-          const formattedPrompt = `[Scheduled task "${sched.label || sched.id}" fired at ${new Date().toISOString()}] ${sched.prompt}`;
+        const db = this.getSessionDb(item.sessionId);
+        try {
+          sched = db.getSchedule(item.scheduleId);
+          if (!sched || sched.enabled === 0) {
+            continue;
+          }
+
+          const session = this.registry.findById(item.sessionId);
+          const isActive = Boolean(session && session.status === "active");
+
+          if (sched.kind === "once") {
+            if (!isActive) {
+              // Preserve enabled=1 in SQLite so catchUpSession fires it when resumed
+              continue;
+            }
+            db.markFired(sched.id, new Date().toISOString(), null);
+            shouldFire = true;
+            chatJid = session!.chatJid;
+            formattedPrompt = item.catchUp
+              ? `[Scheduled task "${sched.label || sched.id}" fired at ${new Date().toISOString()} (catch-up)] ${sched.prompt}`
+              : `[Scheduled task "${sched.label || sched.id}" fired at ${new Date().toISOString()}] ${sched.prompt}`;
+          } else if (sched.kind === "recurring" && sched.cronExpr) {
+            try {
+              const parser = CronExpressionParser.parse(sched.cronExpr, {
+                tz: this.tz,
+                currentDate: new Date(),
+              });
+              const nextDate = parser.next().toDate();
+              db.markFired(sched.id, new Date().toISOString(), nextDate.toISOString());
+              nextRecurringFireAt = nextDate.getTime();
+            } catch {
+              db.cancelSchedule(sched.id);
+              continue;
+            }
+            if (isActive) {
+              shouldFire = true;
+              chatJid = session!.chatJid;
+              formattedPrompt = `[Scheduled task "${sched.label || sched.id}" fired at ${new Date().toISOString()}] ${sched.prompt}`;
+            }
+          }
+        } finally {
+          db.close();
+        }
+
+        if (nextRecurringFireAt !== null && !this.isStopped) {
+          this.heap.push({
+            sessionId: item.sessionId,
+            scheduleId: sched!.id,
+            nextFireAt: nextRecurringFireAt,
+          });
+        }
+
+        if (shouldFire && !this.isStopped) {
+          this.inFlightKeys.add(flightKey);
           try {
             await this.onFire({
               sessionId: item.sessionId,
-              chatJid: session.chatJid,
-              scheduleId: sched.id,
+              chatJid,
+              scheduleId: sched!.id,
               prompt: formattedPrompt,
             });
           } catch {
             // non-fatal to engine
+          } finally {
+            this.inFlightKeys.delete(flightKey);
           }
         }
-
-        if (sched.kind === "once") {
-          db.markFired(sched.id, new Date().toISOString(), null);
-        } else if (sched.kind === "recurring" && sched.cronExpr) {
-          try {
-            const parser = CronExpressionParser.parse(sched.cronExpr, {
-              tz: this.tz,
-              currentDate: new Date(),
-            });
-            const nextDate = parser.next().toDate();
-            db.markFired(sched.id, new Date().toISOString(), nextDate.toISOString());
-
-            this.heap.push({
-              sessionId: item.sessionId,
-              scheduleId: sched.id,
-              nextFireAt: nextDate.getTime(),
-            });
-          } catch {
-            // bad cron expression, disable
-            db.cancelSchedule(sched.id);
-          }
+      }
+    } finally {
+      this.isTicking = false;
+      if (!this.isStopped) {
+        if (this.needsRetick) {
+          this.needsRetick = false;
+          void this.tick();
+        } else {
+          this.armTimer();
         }
-      } finally {
-        db.close();
       }
     }
-
-    this.armTimer();
   }
 
   stop(): void {
+    this.isStopped = true;
     this.isRunning = false;
+    this.needsRetick = false;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
