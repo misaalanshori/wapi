@@ -805,7 +805,10 @@ export class AgentSessionManager {
           const progressText = `⏳ _Working on your request..._\n\n${progressSteps.join("\n")}`;
           try {
             if (!progressKey) {
-              const msgId = await waLink.sendMessage(chatJid, progressText);
+              const msgId =
+                typeof (waLink as any).attachSocketEvents === "function"
+                  ? await (waLink as any).sendMessage(chatJid, progressText, { skipArchive: true })
+                  : await waLink.sendMessage(chatJid, progressText);
               progressKey = { remoteJid: chatJid, id: msgId, fromMe: true };
               if (!turnFinished && !isStale()) {
                 this.activeProgressMessageIds.set(sessionId, { chatJid, messageId: msgId });

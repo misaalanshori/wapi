@@ -118,6 +118,7 @@ export interface WhatsAppLinkOptions {
   onMessageUpdates?: (updates: any[]) => Promise<void> | void;
   onPollCreated?: (event: PollCreatedEvent) => void;
   onReaction?: (event: InboundReactionEvent) => Promise<void> | void;
+  onOutboundMedia?: (chatJid: string, messageId: string, filePath: string) => void;
   voiceTranscoder?: (inputPath: string) => Promise<Buffer>;
   onReady?: () => void;
   onGroupUpdate?: (chatJid: string) => void;
@@ -213,6 +214,7 @@ export class WhatsAppLink {
   private readonly onMessageUpdates?: (updates: any[]) => Promise<void> | void;
   private readonly onPollCreated?: (event: PollCreatedEvent) => void;
   private readonly onReaction?: (event: InboundReactionEvent) => Promise<void> | void;
+  private readonly onOutboundMedia?: (chatJid: string, messageId: string, filePath: string) => void;
   private readonly voiceTranscoder: (inputPath: string) => Promise<Buffer>;
   private readonly onReady?: () => void;
   private readonly onGroupUpdate?: (chatJid: string) => void;
@@ -243,6 +245,7 @@ export class WhatsAppLink {
     this.onMessageUpdates = options.onMessageUpdates;
     this.onPollCreated = options.onPollCreated;
     this.onReaction = options.onReaction;
+    this.onOutboundMedia = options.onOutboundMedia;
     this.voiceTranscoder = options.voiceTranscoder ?? transcodeToOpusVoiceNote;
     this.onReady = options.onReady;
     this.onGroupUpdate = options.onGroupUpdate;
@@ -341,6 +344,28 @@ export class WhatsAppLink {
   async getCachedMessage(key: proto.IMessageKey | undefined): Promise<proto.IMessage | undefined> {
     if (!key?.id) return undefined;
     return this.sentMessageCache.get(key.id);
+  }
+
+  private async archiveOutboundMessage(
+    chatJid: string,
+    messageId: string,
+    fallbackMessage: proto.IMessage
+  ): Promise<void> {
+    if (!this.onHistoryMessages) return;
+    const rawMsg: proto.IWebMessageInfo = {
+      key: {
+        remoteJid: chatJid,
+        id: messageId,
+        fromMe: true,
+      },
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      message: fallbackMessage,
+    };
+    try {
+      await this.onHistoryMessages([rawMsg]);
+    } catch {
+      // non-fatal history archiving error
+    }
   }
 
   private async resolveWaVersion(): Promise<[number, number, number] | undefined> {
@@ -726,6 +751,10 @@ export class WhatsAppLink {
       sendOpts
     );
 
+    if (!resolvedOptions?.skipArchive) {
+      await this.archiveOutboundMessage(chatJid, messageId, { conversation: text });
+    }
+
     return messageId;
   }
 
@@ -772,6 +801,10 @@ export class WhatsAppLink {
         },
         sendOpts
       );
+      await this.archiveOutboundMessage(chatJid, messageId, {
+        audioMessage: { mimetype: "audio/ogg; codecs=opus", ptt: true },
+      });
+      this.onOutboundMedia?.(chatJid, messageId, options.filePath);
       return messageId;
     }
 
@@ -783,12 +816,16 @@ export class WhatsAppLink {
     const mentions = autoMentions.length > 0 ? autoMentions : undefined;
 
     let payload: any;
+    let fallbackArchiveMsg: proto.IMessage;
     if (mimeType.startsWith("image/")) {
       payload = {
         image: buffer,
         mimetype: mimeType,
         caption: options.caption,
         mentions,
+      };
+      fallbackArchiveMsg = {
+        imageMessage: { mimetype: mimeType, caption: options.caption },
       };
     } else if (mimeType.startsWith("video/")) {
       payload = {
@@ -797,12 +834,18 @@ export class WhatsAppLink {
         caption: options.caption,
         mentions,
       };
+      fallbackArchiveMsg = {
+        videoMessage: { mimetype: mimeType, caption: options.caption },
+      };
     } else if (mimeType.startsWith("audio/")) {
       payload = {
         audio: buffer,
         mimetype: mimeType,
         caption: options.caption,
         mentions,
+      };
+      fallbackArchiveMsg = {
+        audioMessage: { mimetype: mimeType, ptt: false },
       };
     } else {
       payload = {
@@ -812,9 +855,14 @@ export class WhatsAppLink {
         caption: options.caption,
         mentions,
       };
+      fallbackArchiveMsg = {
+        documentMessage: { mimetype: mimeType, fileName: baseName, caption: options.caption },
+      };
     }
 
     await this.socket.sendMessage(chatJid, payload, sendOpts);
+    await this.archiveOutboundMessage(chatJid, messageId, fallbackArchiveMsg);
+    this.onOutboundMedia?.(chatJid, messageId, options.filePath);
     return messageId;
   }
 
@@ -891,6 +939,14 @@ export class WhatsAppLink {
       selectableCount,
       messageSecret,
     });
+    await this.archiveOutboundMessage(chatJid, messageId, {
+      pollCreationMessageV3: {
+        name: options.question,
+        options: options.values.map((v) => ({ optionName: v })),
+        selectableOptionsCount: selectableCount,
+      },
+      messageContextInfo: { messageSecret },
+    });
 
     return messageId;
   }
@@ -931,6 +987,15 @@ export class WhatsAppLink {
       },
       sendOpts
     );
+    await this.archiveOutboundMessage(chatJid, messageId, {
+      locationMessage: {
+        degreesLatitude: options.latitude,
+        degreesLongitude: options.longitude,
+        name: options.name,
+        address: options.address,
+        url: options.url,
+      },
+    });
 
     return messageId;
   }
@@ -964,6 +1029,23 @@ export class WhatsAppLink {
         },
       },
       sendOpts
+    );
+    await this.archiveOutboundMessage(
+      chatJid,
+      messageId,
+      options.contacts.length === 1
+        ? {
+            contactMessage: {
+              displayName: options.contacts[0].displayName,
+              vcard: options.contacts[0].vcard,
+            },
+          }
+        : {
+            contactsArrayMessage: {
+              displayName: options.displayName,
+              contacts: options.contacts,
+            },
+          }
     );
 
     return messageId;

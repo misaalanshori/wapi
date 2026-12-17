@@ -899,6 +899,9 @@ export async function main() {
     onHistoryMessages: (messages) => {
       chatHistoryStore.ingestRawMessages(messages, waLink.getBotJids());
     },
+    onOutboundMedia: (chatJid, messageId, filePath) => {
+      chatHistoryStore.attachMediaPath(chatJid, messageId, filePath);
+    },
     onMessageUpdates: (updates) => {
       applyWhatsAppMessageUpdates(updates, chatHistoryStore);
     },
