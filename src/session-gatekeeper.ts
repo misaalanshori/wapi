@@ -58,6 +58,10 @@ export function formatHelpMessage(): string {
   ].join("\n");
 }
 
+type GatekeeperLockedOutcome =
+  | { kind: "immediate"; decision: GatekeeperDecision }
+  | { kind: "deferred"; run: () => Promise<GatekeeperDecision> };
+
 export class SessionGatekeeper {
   private readonly secretWord: string;
   private readonly registry: SessionRegistry;
@@ -95,33 +99,39 @@ export class SessionGatekeeper {
     mediaInfo?: any;
   }): Promise<GatekeeperDecision> {
     const previous = this.chatLocks.get(msg.chatJid) || Promise.resolve();
-    const currentTask = (async () => {
+    const currentTask = (async (): Promise<GatekeeperLockedOutcome> => {
       try {
         await previous;
       } catch {
         // Ignore prior failure so subsequent messages are not blocked
       }
-      return this._handleMessage(msg);
+      return this._decideLocked(msg);
     })();
 
     this.chatLocks.set(msg.chatJid, currentTask);
+    let outcome: GatekeeperLockedOutcome;
     try {
-      return await currentTask;
+      outcome = await currentTask;
     } finally {
       if (this.chatLocks.get(msg.chatJid) === currentTask) {
         this.chatLocks.delete(msg.chatJid);
       }
     }
+
+    if (outcome.kind === "deferred") {
+      return outcome.run();
+    }
+    return outcome.decision;
   }
 
-  private async _handleMessage(msg: {
+  private async _decideLocked(msg: {
     chatJid: string;
     senderJid: string;
     text: string;
     kind?: MessageKind;
     rawMessage?: any;
     mediaInfo?: any;
-  }): Promise<GatekeeperDecision> {
+  }): Promise<GatekeeperLockedOutcome> {
     const kind: MessageKind = msg.kind ?? "text";
     const trimmed = msg.text.trim();
     const cleanCommand = trimmed.replace(/^@\S+\s*/, "").trim();
@@ -130,17 +140,17 @@ export class SessionGatekeeper {
     if (!activeSession) {
       // Chat is UNINITIALIZED
       if (kind === "audio") {
-        return { type: "drop" };
+        return { kind: "immediate", decision: { type: "drop" } };
       }
 
       const match = cleanCommand.match(this.initRegex);
       if (!match) {
-        return { type: "drop" };
+        return { kind: "immediate", decision: { type: "drop" } };
       }
 
       const [, providedSecret, providedUuid] = match;
       if (providedSecret !== this.secretWord) {
-        return { type: "drop" };
+        return { kind: "immediate", decision: { type: "drop" } };
       }
 
       if (!providedUuid) {
@@ -149,16 +159,19 @@ export class SessionGatekeeper {
         this.registry.createSession(newUuid, msg.chatJid);
 
         return {
-          type: "reply",
-          text: `session started — save this id to resume it later: ${newUuid}`,
-          sessionId: newUuid,
+          kind: "immediate",
+          decision: {
+            type: "reply",
+            text: `session started — save this id to resume it later: ${newUuid}`,
+            sessionId: newUuid,
+          },
         };
       } else {
         // Resume session by UUID
         const exists = await this.sessionExistsOnDisk(providedUuid);
         if (!exists) {
           // Do not leak whether UUID exists
-          return { type: "drop" };
+          return { kind: "immediate", decision: { type: "drop" } };
         }
 
         const existingRecord = this.registry.findById(providedUuid);
@@ -179,9 +192,12 @@ export class SessionGatekeeper {
         }
 
         return {
-          type: "reply",
-          text: `session resumed: ${providedUuid}`,
-          sessionId: providedUuid,
+          kind: "immediate",
+          decision: {
+            type: "reply",
+            text: `session resumed: ${providedUuid}`,
+            sessionId: providedUuid,
+          },
         };
       }
     }
@@ -189,9 +205,12 @@ export class SessionGatekeeper {
     // Chat is ACTIVE
     if (kind === "audio") {
       return {
-        type: "reply",
-        text: "Sorry, I cannot understand audio or voice notes yet. Please send a text message or image.",
-        sessionId: activeSession.id,
+        kind: "immediate",
+        decision: {
+          type: "reply",
+          text: "Sorry, I cannot understand audio or voice notes yet. Please send a text message or image.",
+          sessionId: activeSession.id,
+        },
       };
     }
 
@@ -201,90 +220,112 @@ export class SessionGatekeeper {
         await this.onSessionPaused(activeSession.id);
       }
       return {
-        type: "reply",
-        text: `session paused. Resume anytime with /init-session <secret> ${activeSession.id}`,
-        sessionId: activeSession.id,
+        kind: "immediate",
+        decision: {
+          type: "reply",
+          text: `session paused. Resume anytime with /init-session <secret> ${activeSession.id}`,
+          sessionId: activeSession.id,
+        },
       };
     }
 
     if (/^\/init-session(\s+.*)?$/i.test(cleanCommand)) {
       return {
-        type: "reply",
-        text: `already active. Session ID: ${activeSession.id}`,
-        sessionId: activeSession.id,
+        kind: "immediate",
+        decision: {
+          type: "reply",
+          text: `already active. Session ID: ${activeSession.id}`,
+          sessionId: activeSession.id,
+        },
       };
     }
 
     if (/^\/help$/i.test(cleanCommand)) {
       return {
-        type: "reply",
-        text: formatHelpMessage(),
-        sessionId: activeSession.id,
+        kind: "immediate",
+        decision: {
+          type: "reply",
+          text: formatHelpMessage(),
+          sessionId: activeSession.id,
+        },
       };
     }
 
     if (/^\/session$/i.test(cleanCommand)) {
       if (this.onSessionStatus) {
-        const text = await this.onSessionStatus(activeSession.id, msg.chatJid);
+        const sessionId = activeSession.id;
         return {
-          type: "reply",
-          text,
-          sessionId: activeSession.id,
+          kind: "deferred",
+          run: async () => {
+            const text = await this.onSessionStatus!(sessionId, msg.chatJid);
+            return { type: "reply", text, sessionId };
+          },
         };
       }
       return {
-        type: "reply",
-        text: `Active Session ID: ${activeSession.id}`,
-        sessionId: activeSession.id,
+        kind: "immediate",
+        decision: {
+          type: "reply",
+          text: `Active Session ID: ${activeSession.id}`,
+          sessionId: activeSession.id,
+        },
       };
     }
 
     const ollamaMatch = cleanCommand.match(/^\/ollama(?:-([a-z]+))?(?:\s+(.*))?$/i);
     if (ollamaMatch) {
       if (this.onOllamaCommand) {
-        const text = await this.onOllamaCommand(cleanCommand, msg.chatJid);
+        const sessionId = activeSession.id;
         return {
-          type: "reply",
-          text,
-          sessionId: activeSession.id,
+          kind: "deferred",
+          run: async () => {
+            const text = await this.onOllamaCommand!(cleanCommand, msg.chatJid);
+            return { type: "reply", text, sessionId };
+          },
         };
       }
     }
 
     if (/^\/(?:stop|cancel)$/i.test(cleanCommand)) {
-      const text = this.onStop
-        ? await this.onStop(activeSession.id, msg.chatJid)
-        : "Nothing is currently running.";
+      const sessionId = activeSession.id;
       return {
-        type: "reply",
-        text,
-        sessionId: activeSession.id,
+        kind: "deferred",
+        run: async () => {
+          const text = this.onStop
+            ? await this.onStop(sessionId, msg.chatJid)
+            : "Nothing is currently running.";
+          return { type: "reply", text, sessionId };
+        },
       };
     }
 
     const compactMatch = cleanCommand.match(/^\/compact(?:\s+(.*))?$/i);
     if (compactMatch) {
       const instructions = compactMatch[1]?.trim() || undefined;
-      const text = this.onCompact
-        ? await this.onCompact(activeSession.id, msg.chatJid, instructions)
-        : "Compaction is not configured for this session.";
+      const sessionId = activeSession.id;
       return {
-        type: "reply",
-        text,
-        sessionId: activeSession.id,
+        kind: "deferred",
+        run: async () => {
+          const text = this.onCompact
+            ? await this.onCompact(sessionId, msg.chatJid, instructions)
+            : "Compaction is not configured for this session.";
+          return { type: "reply", text, sessionId };
+        },
       };
     }
 
     const thinkMatch = cleanCommand.match(/^\/think(?:\s+(.*))?$/i);
     if (thinkMatch) {
       const level = thinkMatch[1]?.trim() || undefined;
-      const text = this.onThink
-        ? await this.onThink(activeSession.id, msg.chatJid, level)
-        : "Thinking level control is not configured.";
+      const sessionId = activeSession.id;
       return {
-        type: "reply",
-        text,
-        sessionId: activeSession.id,
+        kind: "deferred",
+        run: async () => {
+          const text = this.onThink
+            ? await this.onThink(sessionId, msg.chatJid, level)
+            : "Thinking level control is not configured.";
+          return { type: "reply", text, sessionId };
+        },
       };
     }
 
@@ -293,27 +334,36 @@ export class SessionGatekeeper {
       const steerText = steerMatch[1]?.trim();
       if (!steerText) {
         return {
-          type: "reply",
-          text: "Please provide steering instructions, e.g. /steer you can stop now and summarize.",
-          sessionId: activeSession.id,
+          kind: "immediate",
+          decision: {
+            type: "reply",
+            text: "Please provide steering instructions, e.g. /steer you can stop now and summarize.",
+            sessionId: activeSession.id,
+          },
         };
       }
       return {
-        type: "steer",
-        sessionId: activeSession.id,
-        text: steerText,
+        kind: "immediate",
+        decision: {
+          type: "steer",
+          sessionId: activeSession.id,
+          text: steerText,
+        },
       };
     }
 
     // Forward message to Pi agent
     this.registry.touchSession(activeSession.id);
     return {
-      type: "forward",
-      sessionId: activeSession.id,
-      text: msg.text,
-      kind,
-      rawMessage: msg.rawMessage,
-      mediaInfo: msg.mediaInfo,
+      kind: "immediate",
+      decision: {
+        type: "forward",
+        sessionId: activeSession.id,
+        text: msg.text,
+        kind,
+        rawMessage: msg.rawMessage,
+        mediaInfo: msg.mediaInfo,
+      },
     };
   }
 }

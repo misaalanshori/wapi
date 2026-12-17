@@ -605,6 +605,10 @@ export class AgentSessionManager {
       const currentSessionFile = sessionManager.getSessionFile();
       if (currentSessionFile && meta.piSessionFile !== currentSessionFile) {
         meta.piSessionFile = currentSessionFile;
+        const latestThinking = this.sessionThinkingLevels.get(sessionId);
+        if (latestThinking) {
+          meta.thinkingLevel = latestThinking;
+        }
         await fs.writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8").catch(() => {});
       }
 
@@ -646,6 +650,15 @@ export class AgentSessionManager {
           // ignore
         }
         throw new Error(`Session ${sessionId} disposed or rebound during initialization`);
+      }
+
+      const latestThinking = this.sessionThinkingLevels.get(sessionId);
+      if (
+        latestThinking &&
+        latestThinking !== effectiveThinkingLevel &&
+        typeof (session as any).setThinkingLevel === "function"
+      ) {
+        (session as any).setThinkingLevel(latestThinking);
       }
 
       this.liveSessions.set(sessionId, session);
