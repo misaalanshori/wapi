@@ -49,3 +49,26 @@ export function getDisconnectAction(
     backoffMs,
   };
 }
+
+/**
+ * Distinguishes definitive WhatsApp session revocations (explicit `device_removed`
+ * conflict or intentional client logout) from ambiguous `401` stream errors that should
+ * be verified with a reconnect attempt before discarding stored credentials.
+ */
+export function isDefinitiveLogoutError(error: Error | Boom | undefined): boolean {
+  const boom = error as Boom | undefined;
+  if (boom?.output?.statusCode !== DisconnectReason.loggedOut) {
+    return false;
+  }
+
+  if (/intentional logout/i.test(boom?.message || "")) {
+    return true;
+  }
+
+  const data = (boom as any)?.data;
+  if (data?.reason === "device_removed" || data?.attrs?.type === "device_removed") {
+    return true;
+  }
+
+  return false;
+}

@@ -1,10 +1,8 @@
 import makeWASocket, {
-  useMultiFileAuthState,
   makeCacheableSignalKeyStore,
   fetchLatestBaileysVersion,
   generateMessageIDV2,
   jidNormalizedUser,
-  DisconnectReason,
   type proto,
   type WASocket,
   type ConnectionState,
@@ -16,7 +14,16 @@ import path from "path";
 import http from "node:http";
 import { EchoTracker } from "./echo-tracker.js";
 import { extractMessageInfo, type ExtractedMessage } from "./message-extractor.js";
-import { getDisconnectAction, DisconnectAction } from "./reconnect-policy.js";
+import { getDisconnectAction, DisconnectAction, isDefinitiveLogoutError } from "./reconnect-policy.js";
+import {
+  createSqliteAuthState,
+  archiveAndResetAuthDir,
+  type SqliteAuthStateHandle,
+} from "./sqlite-auth-state.js";
+
+const WA_VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_SENT_MESSAGE_CACHE = 500;
+const AMBIGUOUS_401_RETRY_MS = 5000;
 
 export interface WhatsAppLinkOptions {
   authDir: string;
@@ -27,6 +34,7 @@ export interface WhatsAppLinkOptions {
   onReady?: () => void;
   onGroupUpdate?: (chatJid: string) => void;
   qrHttpPort?: number;
+  logoutConfirmThreshold?: number;
 }
 
 export function detectMimeType(filePath: string): string {
@@ -96,16 +104,21 @@ export class WhatsAppLink {
   private readonly onReady?: () => void;
   private readonly onGroupUpdate?: (chatJid: string) => void;
   private readonly qrHttpPort?: number;
+  private readonly logoutConfirmThreshold: number;
   private readonly msgRetryCounterCache = createMemoryCacheStore();
   private readonly knownParticipantsByChat = new Map<string, Set<string>>();
+  private readonly sentMessageCache = new Map<string, proto.IMessage>();
 
   private socket: WASocket | null = null;
+  private authStateHandle: SqliteAuthStateHandle | null = null;
   private retryCount = 0;
+  private consecutive401Count = 0;
   private isStopping = false;
   private startGeneration = 0;
   private reconnectTimeout: NodeJS.Timeout | null = null;
   private httpServer: http.Server | null = null;
   private currentQrText: string | null = null;
+  private cachedWaVersion?: { version: [number, number, number]; fetchedAt: number };
 
   constructor(options: WhatsAppLinkOptions) {
     this.authDir = options.authDir;
@@ -116,6 +129,7 @@ export class WhatsAppLink {
     this.onReady = options.onReady;
     this.onGroupUpdate = options.onGroupUpdate;
     this.qrHttpPort = options.qrHttpPort;
+    this.logoutConfirmThreshold = Math.max(1, options.logoutConfirmThreshold ?? 2);
 
     if (this.qrHttpPort) {
       this.startHttpServer(this.qrHttpPort);
@@ -185,6 +199,49 @@ export class WhatsAppLink {
     }
   }
 
+  private closeAuthHandle(): void {
+    const handle = this.authStateHandle;
+    this.authStateHandle = null;
+    if (handle) {
+      handle.close();
+    }
+  }
+
+  private cacheSentMessage(messageId: string, content: proto.IMessage): void {
+    if (this.sentMessageCache.has(messageId)) {
+      this.sentMessageCache.delete(messageId);
+    }
+    this.sentMessageCache.set(messageId, content);
+    while (this.sentMessageCache.size > MAX_SENT_MESSAGE_CACHE) {
+      const oldestKey = this.sentMessageCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.sentMessageCache.delete(oldestKey);
+    }
+  }
+
+  async getCachedMessage(key: proto.IMessageKey | undefined): Promise<proto.IMessage | undefined> {
+    if (!key?.id) return undefined;
+    return this.sentMessageCache.get(key.id);
+  }
+
+  private async resolveWaVersion(): Promise<[number, number, number] | undefined> {
+    const now = Date.now();
+    if (
+      this.cachedWaVersion &&
+      now - this.cachedWaVersion.fetchedAt < WA_VERSION_CACHE_TTL_MS
+    ) {
+      return this.cachedWaVersion.version;
+    }
+    const fetched = await fetchLatestBaileysVersion().catch(() => ({
+      version: undefined as [number, number, number] | undefined,
+    }));
+    if (fetched.version) {
+      this.cachedWaVersion = { version: fetched.version, fetchedAt: now };
+      return fetched.version;
+    }
+    return this.cachedWaVersion?.version;
+  }
+
   async start(): Promise<void> {
     const gen = ++this.startGeneration;
     this.isStopping = false;
@@ -194,38 +251,51 @@ export class WhatsAppLink {
       this.socket = null;
       this.detachSocket(prev);
     }
+    this.closeAuthHandle();
 
-    await fs.mkdir(this.authDir, { recursive: true });
+    const version = await this.resolveWaVersion();
     if (this.isStopping || gen !== this.startGeneration) return;
 
-    const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
-    if (this.isStopping || gen !== this.startGeneration) return;
-
-    const { version } = await fetchLatestBaileysVersion().catch(() => ({
-      version: undefined,
-    }));
-    if (this.isStopping || gen !== this.startGeneration) return;
-
-    const sock = makeWASocket({
-      version,
-      auth: {
-        creds: state.creds,
-        keys: makeCacheableSignalKeyStore(
-          state.keys,
-          this.logger.child({ module: "baileys-keys" }) as any
-        ),
-      },
-      msgRetryCounterCache: this.msgRetryCounterCache,
-      logger: this.logger.child({ module: "baileys" }) as any,
-      printQRInTerminal: false,
+    const authHandle = await createSqliteAuthState(this.authDir, {
+      logger: this.logger,
     });
+    if (this.isStopping || gen !== this.startGeneration) {
+      authHandle.close();
+      return;
+    }
+    this.authStateHandle = authHandle;
+
+    let sock: WASocket;
+    try {
+      sock = makeWASocket({
+        version,
+        syncFullHistory: false,
+        markOnlineOnConnect: false,
+        keepAliveIntervalMs: 25_000,
+        auth: {
+          creds: authHandle.state.creds,
+          keys: makeCacheableSignalKeyStore(
+            authHandle.state.keys,
+            this.logger.child({ module: "baileys-keys" }) as any
+          ),
+        },
+        getMessage: async (key) => this.getCachedMessage(key),
+        msgRetryCounterCache: this.msgRetryCounterCache,
+        logger: this.logger.child({ module: "baileys" }) as any,
+        printQRInTerminal: false,
+      });
+    } catch (err) {
+      this.closeAuthHandle();
+      throw err;
+    }
 
     if (this.isStopping || gen !== this.startGeneration) {
       this.detachSocket(sock);
+      this.closeAuthHandle();
       return;
     }
 
-    this.attachSocketEvents(sock, saveCreds);
+    this.attachSocketEvents(sock, authHandle.saveCreds);
   }
 
   attachSocketEvents(sock: WASocket, saveCreds?: () => Promise<void>): void {
@@ -261,7 +331,9 @@ export class WhatsAppLink {
 
       if (connection === "open") {
         this.retryCount = 0;
+        this.consecutive401Count = 0;
         this.currentQrText = null;
+        this.authStateHandle?.snapshotCreds("connection_open");
         this.logger.info(
           { user: sock.user?.id },
           "WhatsApp connection opened successfully"
@@ -278,17 +350,41 @@ export class WhatsAppLink {
         );
 
         if (decision.action === DisconnectAction.WipeAndRepair) {
-          this.logger.error(
-            { statusCode },
-            "WhatsApp logged out (401). Wiping auth credentials to re-pair."
-          );
-          try {
-            await fs.rm(this.authDir, { recursive: true, force: true });
-          } catch (err) {
-            this.logger.error({ err }, "Error removing auth directory");
+          this.consecutive401Count++;
+          const definitive = isDefinitiveLogoutError(lastDisconnect?.error);
+          const confirmed =
+            definitive || this.consecutive401Count >= this.logoutConfirmThreshold;
+
+          if (!confirmed) {
+            this.logger.warn(
+              {
+                statusCode,
+                consecutive401Count: this.consecutive401Count,
+                logoutConfirmThreshold: this.logoutConfirmThreshold,
+              },
+              "Received ambiguous 401 disconnect; preserving auth credentials and retrying once to confirm"
+            );
+            this.retryCount++;
+            await this.scheduleReconnect(AMBIGUOUS_401_RETRY_MS);
+          } else {
+            this.logger.error(
+              { statusCode, definitive, consecutive401Count: this.consecutive401Count },
+              "Confirmed WhatsApp logout (401). Archiving auth backup and resetting credentials to re-pair."
+            );
+            try {
+              await archiveAndResetAuthDir(
+                this.authDir,
+                "logged_out",
+                this.authStateHandle,
+                { logger: this.logger }
+              );
+            } catch (err) {
+              this.logger.error({ err }, "Error archiving and resetting auth credentials");
+            }
+            this.retryCount = 0;
+            this.consecutive401Count = 0;
+            await this.scheduleReconnect(0);
           }
-          this.retryCount = 0;
-          await this.scheduleReconnect(0);
         } else {
           this.retryCount++;
           await this.scheduleReconnect(decision.backoffMs);
@@ -426,6 +522,7 @@ export class WhatsAppLink {
 
     const messageId = generateMessageIDV2(this.socket.user?.id);
     this.echoTracker.track(messageId);
+    this.cacheSentMessage(messageId, { conversation: text });
 
     const autoMentions = this.extractMentions(text, chatJid);
     const mentions = Array.from(new Set([...autoMentions, ...(explicitMentions || [])]));
@@ -577,5 +674,7 @@ export class WhatsAppLink {
       this.socket = null;
       this.detachSocket(current);
     }
+
+    this.closeAuthHandle();
   }
 }
