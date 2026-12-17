@@ -40,7 +40,7 @@ export interface MessageDebouncerOptions {
   debounceMs: number;
   maxWaitMs?: number;
   onFlush: (batch: FlushedDebounceBatch) => Promise<void>;
-  onError?: (err: unknown, sessionId: string) => void;
+  onError?: (err: unknown, sessionId: string, chatJid?: string) => void;
 }
 
 /**
@@ -65,7 +65,7 @@ export class MessageDebouncer {
   private readonly debounceMs: number;
   private readonly maxWaitMs: number;
   private readonly onFlush: (batch: FlushedDebounceBatch) => Promise<void>;
-  private readonly onError?: (err: unknown, sessionId: string) => void;
+  private readonly onError?: (err: unknown, sessionId: string, chatJid?: string) => void;
   private readonly batches = new Map<string, PendingBatch>();
 
   constructor(options: MessageDebouncerOptions) {
@@ -248,7 +248,7 @@ export class MessageDebouncer {
         count: readyPayloads.length,
       });
     } catch (err) {
-      this.onError?.(err, batch.sessionId);
+      this.onError?.(err, batch.sessionId, batch.chatJid);
     }
   }
 }

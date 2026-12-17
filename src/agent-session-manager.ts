@@ -773,6 +773,7 @@ export class AgentSessionManager {
     let turnsCount = 0;
     const startTime = Date.now();
     let turnFinished = false;
+    let turnFailed = false;
     let progressCompleted = false;
     let progressFlushChain: Promise<void> = Promise.resolve();
 
@@ -827,6 +828,8 @@ export class AgentSessionManager {
         const wasStopped = isStale();
         const label = wasStopped
           ? "⏹️ _Stopped_"
+          : turnFailed
+          ? "❌ _Failed_"
           : `✅ _Completed (${turnsCount} turn${turnsCount === 1 ? "" : "s"})_`;
         try {
           await (waLink as any).editMessage(chatJid, progressKey, label);
@@ -1029,6 +1032,11 @@ export class AgentSessionManager {
         return reply;
       }
       return null;
+    } catch (turnErr) {
+      if (!isStale()) {
+        turnFailed = true;
+      }
+      throw turnErr;
     } finally {
       turnFinished = true;
       if (this.activeTurnSentTexts.get(sessionId) === sentMidTurnTexts) {

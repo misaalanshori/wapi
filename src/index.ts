@@ -55,6 +55,23 @@ export function applyWhatsAppMessageUpdates(
   }
 }
 
+const TURN_ERROR_NOTICE =
+  "⚠️ Sorry, I ran into an error while processing your request. Please try again in a moment (or check `/session`).";
+
+async function notifyActiveChatOfTurnError(
+  registry: Pick<SessionRegistry, "findActiveByChatJid">,
+  waLink: { sendMessage?: (chatJid: string, text: string) => Promise<any> },
+  chatJid: string,
+  sessionId: string
+): Promise<void> {
+  if (typeof waLink.sendMessage !== "function") return;
+  const current = registry.findActiveByChatJid(chatJid);
+  if (!current || current.id !== sessionId) {
+    return;
+  }
+  await waLink.sendMessage(chatJid, TURN_ERROR_NOTICE).catch(() => {});
+}
+
 export interface InboundReactionHandlerDeps {
   logger: pino.Logger;
   registry: Pick<SessionRegistry, "findActiveByChatJid">;
@@ -188,16 +205,21 @@ export function createInboundReactionHandler(deps: InboundReactionHandlerDeps) {
         isGroup,
         messageId: stored.messageId,
       });
-      await agentManager.deliverMessage(
-        activeSession.id,
-        event.chatJid,
-        retryPrompt,
-        waLink as any,
-        undefined,
-        { isGroup },
-        stored.rawKey,
-        { skipMarkAsRead: true }
-      );
+      try {
+        await agentManager.deliverMessage(
+          activeSession.id,
+          event.chatJid,
+          retryPrompt,
+          waLink as any,
+          undefined,
+          { isGroup },
+          stored.rawKey,
+          { skipMarkAsRead: true }
+        );
+      } catch (err) {
+        logger.error({ err, sessionId: activeSession.id }, "Error retrying message via reaction shortcut");
+        await notifyActiveChatOfTurnError(registry, waLink, event.chatJid, activeSession.id);
+      }
     }
   };
 }
@@ -271,8 +293,11 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
               { skipMarkAsRead: readAllMessages }
             );
           },
-          onError: (err, sessionId) => {
+          onError: async (err, sessionId, chatJid) => {
             logger.error({ err, sessionId }, "Error delivering coalesced messages to agent");
+            if (chatJid) {
+              await notifyActiveChatOfTurnError(registry, waLink, chatJid, sessionId);
+            }
           },
         })
       : undefined);
@@ -654,6 +679,7 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
       } catch (err) {
         slot?.abort();
         logger.error({ err, sessionId: decision.sessionId }, "Error delivering message to agent");
+        await notifyActiveChatOfTurnError(registry, waLink, msg.chatJid, decision.sessionId);
       }
     }
   };
@@ -807,8 +833,11 @@ export async function main() {
               { skipMarkAsRead: config.readAllMessages }
             );
           },
-          onError: (err, sessionId) => {
+          onError: async (err, sessionId, chatJid) => {
             logger.error({ err, sessionId }, "Error delivering coalesced messages to agent");
+            if (chatJid) {
+              await notifyActiveChatOfTurnError(registry, waLink, chatJid, sessionId);
+            }
           },
         })
       : undefined;
