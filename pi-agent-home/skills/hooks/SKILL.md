@@ -1,11 +1,11 @@
 ---
 name: hooks
-description: Language-agnostic self-triggering loopback webhooks (`hook` tool + `wapi-hook`) for launching long-running or event-driven background scripts without blocking the active chat turn. Use whenever a task takes more than ~15-20 seconds, scrapes/trains/builds in the background, or waits on an external event in Python, Node, Bash, or tmux.
+description: Language-agnostic self-triggering loopback webhooks (`hook` tool + `wapi-hook`) for launching long-running or event-driven background scripts without blocking the active chat turn. Use whenever a command or script takes more than ~15-20 seconds, runs scrapes/builds/downloads/training in the background, or waits on an external event in Python, Node, Bash, or tmux. Do not use for fixed wall-clock reminders or cron jobs (use `schedule`).
 ---
 
 # Programmatic Self-Triggering Hooks
 
-You have a session-scoped `hook` tool backed by a loopback-only HTTP server (`127.0.0.1`).
+You have a session-scoped `hook` tool backed by a loopback-only HTTP server (`127.0.0.1`), plus `wapi-hook` preinstalled on `PATH` (`/usr/local/bin/wapi-hook`).
 It lets code you launch in `bash` wake you up asynchronously when finished or when an event occurs — returning control to you inside this exact WhatsApp chat.
 
 ## Decision Rule: `hook` vs `schedule` vs `send_message`
@@ -18,7 +18,7 @@ It lets code you launch in `bash` wake you up asynchronously when finished or wh
 
 1. **Create the hook first** using `hook({ action: "create", label: "...", prompt: "...", notifyOnTimeout: true })`:
    - `mode: "once"` (default) auto-consumes after firing once so retries never spam duplicate turns.
-   - Set `notifyOnTimeout: true` and an appropriate `ttlSeconds` for long jobs so you still wake up if the process is OOM-killed before finishing.
+   - Default `ttlSeconds` is `86400` (24h). Set `notifyOnTimeout: true` and an appropriate `ttlSeconds` for long jobs so you still wake up if the process is OOM-killed before finishing.
 2. **Launch detached in background** (using `wapi-hook run` or inside a `tmux` session):
    ```bash
    wapi-hook run <HOOK_URL> -- python3 my_job.py
@@ -55,7 +55,8 @@ If your script wants to send custom structured payloads or stay running as a `pe
   # or: curl -fsS -X POST -H "Content-Type: application/json" -d '{"status":"ok"}' "$HOOK_URL"
   ```
 
-## Persistent Watcher Guardrails
-- For continuous monitors/daemons, create the hook with `mode: "persistent"`, `cooldownSeconds: 30` (minimum server cooldown applies), and `maxFires` (or `ttlSeconds`).
+## Persistent Watcher Guardrails & Server Limits
+- For continuous monitors/daemons, create the hook with `mode: "persistent"`, `cooldownSeconds: 30` (server default minimum cooldown is `15s`), and `maxFires` (or `ttlSeconds`).
 - Always `hook({ action: "cancel", id: "hk_..." })` when you stop the watcher.
+- Session limit is up to `25` active hooks per session (default), and POST body limit is `256KB` (`262144` bytes).
 - Payloads larger than `8000` characters are automatically spilled to `hook-events/<file>` and summarized inline with the file path so your context stays small.
