@@ -680,4 +680,35 @@ describe("WhatsAppLink message handling", () => {
       emoji: "📌",
     });
   });
+
+  it("transcodes and sends native Opus PTT voice notes when voiceNote is true", async () => {
+    const transcodedOpus = Buffer.from("OggS-fake-opus-stream");
+    const voiceTranscoder = vi.fn().mockResolvedValue(transcodedOpus);
+    const link = new WhatsAppLink({
+      authDir: "./test-auth",
+      echoTracker,
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+      voiceTranscoder,
+    });
+    link.attachSocketEvents(mockSocket);
+
+    const pttId = await link.sendFile("chat-1@s.whatsapp.net", {
+      filePath: "/tmp/speech.wav",
+      caption: "Ignored on PTT",
+      voiceNote: true,
+    });
+
+    expect(voiceTranscoder).toHaveBeenCalledWith("/tmp/speech.wav");
+    expect(mockSocket.sendMessage).toHaveBeenCalledWith(
+      "chat-1@s.whatsapp.net",
+      {
+        audio: transcodedOpus,
+        mimetype: "audio/ogg; codecs=opus",
+        ptt: true,
+      },
+      { messageId: pttId }
+    );
+    expect(echoTracker.isSelfEcho(pttId)).toBe(true);
+  });
 });

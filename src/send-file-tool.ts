@@ -7,6 +7,7 @@ export interface SendFilePayload {
   filePath: string;
   caption?: string;
   fileName?: string;
+  voiceNote?: boolean;
   quoted?: proto.IWebMessageInfo;
 }
 
@@ -39,6 +40,12 @@ export function registerSendFileTool(
             description: "Optional custom file name for document attachments (e.g. 'summary.pdf')",
           })
         ),
+        voiceNote: Type.Optional(
+          Type.Boolean({
+            description:
+              "When true, transcodes audio to Opus OGG and sends it as a native playable WhatsApp voice note (PTT).",
+          })
+        ),
         replyToMessageId: Type.Optional(
           Type.String({
             description:
@@ -48,7 +55,13 @@ export function registerSendFileTool(
       }),
       execute: async (
         _toolCallId: string,
-        params: { filePath: string; caption?: string; fileName?: string; replyToMessageId?: string }
+        params: {
+          filePath: string;
+          caption?: string;
+          fileName?: string;
+          voiceNote?: boolean;
+          replyToMessageId?: string;
+        }
       ) => {
         try {
           const resolvedPath = path.isAbsolute(params.filePath)
@@ -87,6 +100,9 @@ export function registerSendFileTool(
             caption: params.caption,
             fileName: params.fileName,
           };
+          if (params.voiceNote === true) {
+            payload.voiceNote = true;
+          }
           if (quoted) {
             payload.quoted = quoted;
           }

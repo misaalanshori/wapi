@@ -11,8 +11,33 @@ import type { Logger } from "pino";
 import crypto from "crypto";
 import qrcode from "qrcode-terminal";
 import fs from "fs/promises";
+import os from "os";
 import path from "path";
 import http from "node:http";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Transcodes an audio file to mono 48kHz Opus OGG suitable for native WhatsApp PTT voice notes.
+ */
+export async function transcodeToOpusVoiceNote(inputPath: string): Promise<Buffer> {
+  const tmpOutPath = path.join(
+    os.tmpdir(),
+    `wapi-ptt-${Date.now()}-${Math.random().toString(36).slice(2)}.ogg`
+  );
+  try {
+    await execFileAsync(
+      "ffmpeg",
+      ["-y", "-i", inputPath, "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", "-ac", "1", "-f", "ogg", tmpOutPath],
+      { timeout: 30_000 }
+    );
+    return await fs.readFile(tmpOutPath);
+  } finally {
+    await fs.unlink(tmpOutPath).catch(() => {});
+  }
+}
 import { EchoTracker } from "./echo-tracker.js";
 import { extractMessageInfo, type ExtractedMessage } from "./message-extractor.js";
 import { getDisconnectAction, DisconnectAction, isDefinitiveLogoutError } from "./reconnect-policy.js";
@@ -72,6 +97,7 @@ export interface WhatsAppLinkOptions {
   onMessageUpdates?: (updates: any[]) => Promise<void> | void;
   onPollCreated?: (event: PollCreatedEvent) => void;
   onReaction?: (event: InboundReactionEvent) => Promise<void> | void;
+  voiceTranscoder?: (inputPath: string) => Promise<Buffer>;
   onReady?: () => void;
   onGroupUpdate?: (chatJid: string) => void;
   qrHttpPort?: number;
@@ -146,6 +172,7 @@ export class WhatsAppLink {
   private readonly onMessageUpdates?: (updates: any[]) => Promise<void> | void;
   private readonly onPollCreated?: (event: PollCreatedEvent) => void;
   private readonly onReaction?: (event: InboundReactionEvent) => Promise<void> | void;
+  private readonly voiceTranscoder: (inputPath: string) => Promise<Buffer>;
   private readonly onReady?: () => void;
   private readonly onGroupUpdate?: (chatJid: string) => void;
   private readonly qrHttpPort?: number;
@@ -175,6 +202,7 @@ export class WhatsAppLink {
     this.onMessageUpdates = options.onMessageUpdates;
     this.onPollCreated = options.onPollCreated;
     this.onReaction = options.onReaction;
+    this.voiceTranscoder = options.voiceTranscoder ?? transcodeToOpusVoiceNote;
     this.onReady = options.onReady;
     this.onGroupUpdate = options.onGroupUpdate;
     this.qrHttpPort = options.qrHttpPort;
@@ -647,17 +675,53 @@ export class WhatsAppLink {
 
   async sendFile(
     chatJid: string,
-    options: { filePath: string; caption?: string; fileName?: string; quoted?: proto.IWebMessageInfo }
+    options: {
+      filePath: string;
+      caption?: string;
+      fileName?: string;
+      voiceNote?: boolean;
+      quoted?: proto.IWebMessageInfo;
+    }
   ): Promise<string> {
     if (!this.socket) {
       throw new Error("Cannot send file: WhatsApp socket is not connected");
     }
 
+    const messageId = generateMessageIDV2(this.socket.user?.id);
+    this.echoTracker.track(messageId);
+
+    const sendOpts: any = { messageId };
+    if (options.quoted) {
+      sendOpts.quoted = options.quoted;
+    }
+
+    if (options.voiceNote) {
+      let opusBuffer: Buffer;
+      try {
+        opusBuffer = await this.voiceTranscoder(options.filePath);
+      } catch (err: any) {
+        if (err?.code === "ENOENT" && path.extname(options.filePath).toLowerCase() === ".ogg") {
+          opusBuffer = await fs.readFile(options.filePath);
+        } else {
+          throw new Error(`Failed to transcode voice note via ffmpeg: ${err?.message || String(err)}`);
+        }
+      }
+
+      await this.socket.sendMessage(
+        chatJid,
+        {
+          audio: opusBuffer,
+          mimetype: "audio/ogg; codecs=opus",
+          ptt: true,
+        },
+        sendOpts
+      );
+      return messageId;
+    }
+
     const buffer = await fs.readFile(options.filePath);
     const mimeType = detectMimeType(options.filePath);
     const baseName = options.fileName || path.basename(options.filePath);
-    const messageId = generateMessageIDV2(this.socket.user?.id);
-    this.echoTracker.track(messageId);
 
     const autoMentions = options.caption ? this.extractMentions(options.caption, chatJid) : [];
     const mentions = autoMentions.length > 0 ? autoMentions : undefined;
@@ -685,11 +749,6 @@ export class WhatsAppLink {
         caption: options.caption,
         mentions,
       };
-    }
-
-    const sendOpts: any = { messageId };
-    if (options.quoted) {
-      sendOpts.quoted = options.quoted;
     }
 
     await this.socket.sendMessage(chatJid, payload, sendOpts);

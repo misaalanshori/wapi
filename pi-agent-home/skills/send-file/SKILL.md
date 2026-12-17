@@ -11,7 +11,7 @@ You have a session-scoped `send_file` tool (`filePath`, optional `caption`, opti
 ## Automatic Media Type Routing
 WAPI detects how to send the file from its file extension:
 - **Images (`.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`):** Sent inline as a WhatsApp image with optional `caption`.
-- **Audio (`.mp3`, `.ogg`, `.wav`, `.m4a`):** Sent as a WhatsApp audio clip with optional `caption`.
+- **Audio (`.mp3`, `.ogg`, `.wav`, `.m4a`):** Sent as an audio file with optional `caption`, OR pass `voiceNote: true` to transcode via `ffmpeg` to Opus OGG and send as a native playable WhatsApp voice note (`ptt: true`; e.g. paired with `espeak-ng` speech synthesis; captions are omitted on PTT voice notes).
 - **Documents (`.pdf`, `.csv`, `.txt`, `.log`, `.json`, `.zip`, `.docx`, `.xlsx`, and all other extensions):** Sent as a downloadable WhatsApp document attachment using `fileName` (or the basename of `filePath`) plus optional `caption`.
 
 ## Best Practices

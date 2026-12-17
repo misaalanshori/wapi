@@ -107,4 +107,24 @@ describe("registerSendFileTool", () => {
       quoted: quotedObj,
     });
   });
+
+  it("forwards voiceNote: true when sending native WhatsApp voice notes", async () => {
+    const factory = registerSendFileTool("chat-1@s.whatsapp.net", tmpDir, mockWaLink);
+    factory(mockPi);
+
+    const audioPath = path.join(tmpDir, "reply.wav");
+    await fs.writeFile(audioPath, "riff-wav");
+
+    const res = await registeredTool.execute("call-ptt", {
+      filePath: "reply.wav",
+      voiceNote: true,
+    });
+    expect(res.isError).toBeUndefined();
+    expect(mockWaLink.sendFile).toHaveBeenCalledWith("chat-1@s.whatsapp.net", {
+      filePath: audioPath,
+      caption: undefined,
+      fileName: undefined,
+      voiceNote: true,
+    });
+  });
 });
