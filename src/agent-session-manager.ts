@@ -682,7 +682,8 @@ export class AgentSessionManager {
     waLink: WaLinkTransport,
     images?: ImageContent[],
     preambleInfo?: Partial<SessionPreambleInfo>,
-    messageKey?: any
+    messageKey?: any,
+    deliveryOptions?: { skipMarkAsRead?: boolean }
   ): Promise<string | null> {
     this.compactionCoordinator?.cancelTimer(sessionId);
     const enqueueEpoch = this.getEpoch(sessionId);
@@ -710,7 +711,8 @@ export class AgentSessionManager {
         preambleInfo,
         messageKey,
         enqueueEpoch,
-        cancelEpoch
+        cancelEpoch,
+        deliveryOptions
       );
     })();
 
@@ -734,12 +736,14 @@ export class AgentSessionManager {
     preambleInfo?: Partial<SessionPreambleInfo>,
     messageKey?: any,
     enqueueEpoch: number = this.getEpoch(sessionId),
-    cancelEpoch: number = this.getTurnCancelEpoch(sessionId)
+    cancelEpoch: number = this.getTurnCancelEpoch(sessionId),
+    deliveryOptions?: { skipMarkAsRead?: boolean }
   ): Promise<string | null> {
-    if (
+    const isStale = () =>
       this.getEpoch(sessionId) !== enqueueEpoch ||
-      this.getTurnCancelEpoch(sessionId) !== cancelEpoch
-    ) {
+      this.getTurnCancelEpoch(sessionId) !== cancelEpoch;
+
+    if (isStale()) {
       return null;
     }
     this.sessionSenders.set(sessionId, waLink as OutboundToolSender);
@@ -747,7 +751,11 @@ export class AgentSessionManager {
     const sentMidTurnTexts = new Set<string>();
     this.activeTurnSentTexts.set(sessionId, sentMidTurnTexts);
 
-    if (messageKey && typeof (waLink as any).markAsRead === "function") {
+    if (
+      !deliveryOptions?.skipMarkAsRead &&
+      messageKey &&
+      typeof (waLink as any).markAsRead === "function"
+    ) {
       await (waLink as any).markAsRead(messageKey).catch(() => {});
     }
     const ackTargetKey = extractAckTargetKey(messageKey);
@@ -787,6 +795,9 @@ export class AgentSessionManager {
           if (!shouldShowProgress() || progressSteps.length === 0) {
             return;
           }
+          if (isStale()) {
+            return;
+          }
           if (turnFinished && !progressKey) {
             return;
           }
@@ -795,7 +806,9 @@ export class AgentSessionManager {
             if (!progressKey) {
               const msgId = await waLink.sendMessage(chatJid, progressText);
               progressKey = { remoteJid: chatJid, id: msgId, fromMe: true };
-              this.activeProgressMessageIds.set(sessionId, { chatJid, messageId: msgId });
+              if (!turnFinished && !isStale()) {
+                this.activeProgressMessageIds.set(sessionId, { chatJid, messageId: msgId });
+              }
             } else if (typeof (waLink as any).editMessage === "function") {
               await (waLink as any).editMessage(chatJid, progressKey, progressText);
             }
@@ -811,7 +824,7 @@ export class AgentSessionManager {
       if (progressCompleted) return;
       if (progressKey && typeof (waLink as any).editMessage === "function") {
         progressCompleted = true;
-        const wasStopped = this.getTurnCancelEpoch(sessionId) !== cancelEpoch;
+        const wasStopped = isStale();
         const label = wasStopped
           ? "⏹️ _Stopped_"
           : `✅ _Completed (${turnsCount} turn${turnsCount === 1 ? "" : "s"})_`;
@@ -824,6 +837,9 @@ export class AgentSessionManager {
     };
 
     const heartbeat = setInterval(() => {
+      if (turnFinished || isStale()) {
+        return;
+      }
       waLink.sendPresenceUpdate(chatJid, "composing").catch(() => {});
       if (!progressKey && shouldShowProgress() && progressSteps.length >= 1) {
         flushProgress().catch(() => {});
@@ -1036,6 +1052,7 @@ export class AgentSessionManager {
 
   async runCompaction(sessionId: string, instructions: string): Promise<void> {
     const enqueueEpoch = this.getEpoch(sessionId);
+    const cancelEpoch = this.getTurnCancelEpoch(sessionId);
     const previous = this.sessionQueues.get(sessionId) || Promise.resolve();
 
     const task = (async () => {
@@ -1044,7 +1061,10 @@ export class AgentSessionManager {
       } catch {
         // ignore previous error
       }
-      if (this.getEpoch(sessionId) !== enqueueEpoch) {
+      if (
+        this.getEpoch(sessionId) !== enqueueEpoch ||
+        this.getTurnCancelEpoch(sessionId) !== cancelEpoch
+      ) {
         return;
       }
       const session = this.liveSessions.get(sessionId);
@@ -1086,19 +1106,33 @@ export class AgentSessionManager {
     chatJid: string,
     text: string,
     waLink: WaLinkTransport,
-    messageKey?: any
+    messageKey?: any,
+    deliveryOptions?: { skipMarkAsRead?: boolean }
   ): Promise<boolean> {
     const session = this.liveSessions.get(sessionId);
     if (session && typeof (session as any).steer === "function" && (session as any).isStreaming) {
       // Invoke steer synchronously while isStreaming is true before awaiting markAsRead
       const steerPromise = Promise.resolve((session as any).steer(text));
-      if (messageKey && typeof (waLink as any).markAsRead === "function") {
+      if (
+        !deliveryOptions?.skipMarkAsRead &&
+        messageKey &&
+        typeof (waLink as any).markAsRead === "function"
+      ) {
         await (waLink as any).markAsRead(messageKey).catch(() => {});
       }
       await steerPromise;
       return true;
     }
-    this.deliverMessage(sessionId, chatJid, text, waLink, undefined, undefined, messageKey).catch(() => {});
+    this.deliverMessage(
+      sessionId,
+      chatJid,
+      text,
+      waLink,
+      undefined,
+      undefined,
+      messageKey,
+      deliveryOptions
+    ).catch(() => {});
     return false;
   }
 
@@ -1404,7 +1438,6 @@ export class AgentSessionManager {
 
   async disposeSession(sessionId: string): Promise<void> {
     this.bumpEpoch(sessionId);
-    this.turnCancelEpochs.delete(sessionId);
     this.sessionThinkingLevels.delete(sessionId);
     this.activeProgressMessageIds.delete(sessionId);
     this.compactionCoordinator?.cancelTimer(sessionId);
@@ -1434,7 +1467,9 @@ export class AgentSessionManager {
       }
     }
     this.liveSessions.clear();
-    this.turnCancelEpochs.clear();
+    for (const id of this.turnCancelEpochs.keys()) {
+      this.bumpTurnCancelEpoch(id);
+    }
     this.sessionThinkingLevels.clear();
     this.activeProgressMessageIds.clear();
     this.fallbackActiveSessions.clear();

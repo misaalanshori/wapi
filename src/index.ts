@@ -195,7 +195,8 @@ export function createInboundReactionHandler(deps: InboundReactionHandlerDeps) {
         waLink as any,
         undefined,
         { isGroup },
-        stored.rawKey
+        stored.rawKey,
+        { skipMarkAsRead: true }
       );
     }
   };
@@ -266,7 +267,8 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
               waLink as any,
               batch.images,
               batch.preambleInfo,
-              batch.messageKeys
+              batch.messageKeys,
+              { skipMarkAsRead: readAllMessages }
             );
           },
           onError: (err, sessionId) => {
@@ -377,10 +379,10 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
       return;
     }
 
-    const messageKey = readAllMessages ? undefined : rawKey;
+    const messageKey = rawKey;
 
     if (decision.type === "reply") {
-      if (messageKey) {
+      if (!readAllMessages && messageKey) {
         await waLink.markAsRead(messageKey);
       }
       if (!registry.findActiveByChatJid(msg.chatJid)) {
@@ -423,7 +425,8 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
           msg.chatJid,
           decision.text,
           waLink as any,
-          messageKey
+          messageKey,
+          { skipMarkAsRead: readAllMessages }
         );
         if (steered) {
           await waLink.sendMessage(msg.chatJid, `Steering active turn: "${decision.text}"`);
@@ -468,7 +471,7 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
           } catch (mediaErr) {
             slot?.abort();
             logger.error({ err: mediaErr, sessionId: decision.sessionId }, "Failed to download image message");
-            if (messageKey) {
+            if (!readAllMessages && messageKey) {
               await waLink.markAsRead(messageKey);
             }
             await waLink.sendMessage(msg.chatJid, "Failed to download image. Please try sending it again.");
@@ -500,7 +503,7 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
           } catch (mediaErr: any) {
             slot?.abort();
             logger.error({ err: mediaErr, sessionId: decision.sessionId }, "Failed to process video message");
-            if (messageKey) {
+            if (!readAllMessages && messageKey) {
               await waLink.markAsRead(messageKey);
             }
             const tooLarge = /exceeds maximum allowed size/i.test(String(mediaErr?.message || ""));
@@ -588,7 +591,7 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
           } catch (mediaErr) {
             slot?.abort();
             logger.error({ err: mediaErr, sessionId: decision.sessionId }, "Failed to download document message");
-            if (messageKey) {
+            if (!readAllMessages && messageKey) {
               await waLink.markAsRead(messageKey);
             }
             await waLink.sendMessage(msg.chatJid, "Failed to download document. Please try sending it again.");
@@ -645,7 +648,8 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
           waLink as any,
           images,
           preambleInfo,
-          messageKey
+          messageKey,
+          { skipMarkAsRead: readAllMessages }
         );
       } catch (err) {
         slot?.abort();
@@ -799,7 +803,8 @@ export async function main() {
               waLink,
               batch.images,
               batch.preambleInfo,
-              batch.messageKeys
+              batch.messageKeys,
+              { skipMarkAsRead: config.readAllMessages }
             );
           },
           onError: (err, sessionId) => {

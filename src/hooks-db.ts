@@ -229,6 +229,13 @@ export class HooksDatabase {
       .run(deliveredAt, eventId);
   }
 
+  claimEventDelivered(eventId: string, deliveredAt: string = new Date().toISOString()): boolean {
+    const info = this.db
+      .prepare(`UPDATE pending_hook_events SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL`)
+      .run(deliveredAt, eventId);
+    return info.changes === 1;
+  }
+
   close(): void {
     try {
       this.db.close();

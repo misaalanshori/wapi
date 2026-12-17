@@ -325,29 +325,27 @@ export class HookEngine {
     }
 
     const db = new HooksDatabase(dbPath);
-    let pending = [];
     try {
-      pending = db.listUndeliveredEvents();
+      const pending = db.listUndeliveredEvents();
       for (const evt of pending) {
-        db.markEventDelivered(evt.id, new Date().toISOString());
+        if (this.isStopped) return;
+        const latest = this.registry.findById(sessionId);
+        if (!latest || latest.status !== "active") {
+          return;
+        }
+        if (!db.claimEventDelivered(evt.id, new Date().toISOString())) {
+          continue;
+        }
+        await this.onFire({
+          sessionId,
+          chatJid: latest.chatJid,
+          hookId: evt.hookId,
+          prompt: `(catch-up) ${evt.promptText}`,
+          reason: "catch_up",
+        });
       }
     } finally {
       db.close();
-    }
-
-    for (const evt of pending) {
-      if (this.isStopped) return;
-      const latest = this.registry.findById(sessionId);
-      if (!latest || latest.status !== "active") {
-        return;
-      }
-      await this.onFire({
-        sessionId,
-        chatJid: latest.chatJid,
-        hookId: evt.hookId,
-        prompt: `(catch-up) ${evt.promptText}`,
-        reason: "catch_up",
-      });
     }
   }
 
