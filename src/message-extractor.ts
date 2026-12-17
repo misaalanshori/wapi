@@ -212,6 +212,8 @@ export function extractMessageInfo(msg: proto.IWebMessageInfo): ExtractedMessage
     m.imageMessage?.contextInfo ??
     m.videoMessage?.contextInfo ??
     m.audioMessage?.contextInfo ??
+    m.documentMessage?.contextInfo ??
+    (m.stickerMessage as any)?.contextInfo ??
     m.locationMessage?.contextInfo ??
     m.liveLocationMessage?.contextInfo ??
     m.contactMessage?.contextInfo ??
@@ -453,6 +455,7 @@ export function extractMessageInfo(msg: proto.IWebMessageInfo): ExtractedMessage
       kind: "audio",
       text: "",
       mentionedJids: mentionedJids.filter(Boolean) as string[],
+      quoted,
       rawMessage: msg,
       mediaInfo: {
         mimeType: m.audioMessage.mimetype ?? "audio/ogg",
