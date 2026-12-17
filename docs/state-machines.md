@@ -18,6 +18,11 @@ This document catalogs every explicit and implicit state machine in WAPI, define
 | **SM-8** | Group Metadata Cache | Implicit | [index.ts](../src/index.ts), [whatsapp-link.ts](../src/whatsapp-link.ts) |
 | **SM-9** | Inbound Message Debouncing & Coalescing | Implicit | [message-debouncer.ts](../src/message-debouncer.ts), [index.ts](../src/index.ts) |
 | **SM-10** | Programmatic Self-Triggering Hooks | Explicit (SQLite) + Implicit (Loopback HTTP & Timer) | [hook-engine.ts](../src/hook-engine.ts), [hooks-db.ts](../src/hooks-db.ts) |
+| **SM-11** | Chat History Archive, Edit/Revoke Sync, & Media Recall | Explicit (SQLite + FTS5) | [chat-history-store.ts](../src/chat-history-store.ts), [chat-history-tool.ts](../src/chat-history-tool.ts), [index.ts](../src/index.ts) |
+| **SM-12** | Encrypted Poll Lifecycle & Vote Tallying | Explicit (SQLite) + Implicit (Crypto) | [chat-history-store.ts](../src/chat-history-store.ts), [poll-results-tool.ts](../src/poll-results-tool.ts) |
+| **SM-13** | Reaction Tracking, `ACK_REACTION`, & Reaction Shortcuts | Explicit (SQLite) + Implicit (Turn/Bookmark) | [chat-history-store.ts](../src/chat-history-store.ts), [index.ts](../src/index.ts), [react-tool.ts](../src/react-tool.ts) |
+| **SM-14** | Session Media Storage & Keyframe Pruning | Implicit (Filesystem) | [media-manager.ts](../src/media-manager.ts), [index.ts](../src/index.ts) |
+| **SM-15** | SQLite Auth State & Credential Self-Healing | Explicit (SQLite WAL + Backups) | [sqlite-auth-state.ts](../src/sqlite-auth-state.ts), [whatsapp-link.ts](../src/whatsapp-link.ts) |
 
 ---
 
@@ -82,8 +87,9 @@ stateDiagram-v2
 
 ### State Carrier
 - SQLite (`DATA_DIR/registry.sqlite`): `sessions(id, chat_jid, status IN ('active', 'paused'), created_at, last_active_at)`
-- `AgentSessionManager` RAM: `liveSessions`, `sessionQueues`, `fallbackActiveSessions`, `sessionChatJids`, `pendingCreations`, `sessionEpochs`
-- Disk: `DATA_DIR/sessions/<uuid>/meta.json` (`chatJid`, `piSessionFile`)
+- `SessionGatekeeper` RAM: two-phase `chatLocks: Map<chatJid, Promise<GatekeeperLockedOutcome>>` (serializes registry state transitions while releasing before long-running `/compact`, `/stop`, `/think`, `/session`, `/ollama` callbacks)
+- `AgentSessionManager` RAM: `liveSessions`, `sessionQueues`, `fallbackActiveSessions`, `sessionChatJids`, `pendingCreations`, `sessionEpochs`, monotonic `turnCancelEpochs`, `sessionThinkingLevels`
+- Disk: `DATA_DIR/sessions/<uuid>/meta.json` (`chatJid`, `piSessionFile`, `thinkingLevel`)
 
 ### States
 - **Per Session UUID:** `NonExistent`, `ActiveCold` (`active` in SQLite, not in `liveSessions`), `ActiveWarm` (`active` in SQLite, cached in `liveSessions` bound to `chatJid`), `Paused` (`paused` in SQLite, disposed from `liveSessions`).
@@ -91,9 +97,10 @@ stateDiagram-v2
 
 ### Invariants
 1. **One-Active-Per-Chat:** For any `chat_jid`, `COUNT(*) WHERE chat_jid = ? AND status = 'active'` is `0` or `1`.
-2. **Chat-Binding Coherence:** If `liveSessions.get(S)` exists, its `send_file` JID, `chat_history` JID, system preamble, and `meta.json.chatJid` match `registry.findById(S).chatJid`.
-3. **Paused Silence & Disposal:** Pausing `S` disposes `liveSessions.get(S)`, clears `fallbackActiveSessions`, clears `ChatHistoryBuffer` for its chat, and fences queued/in-flight turns so they cannot re-create `S` or emit outbound replies.
-4. **Single Instantiation:** Concurrent `getOrCreateSession(S, ...)` callers share one in-flight creation promise.
+2. **Chat-Binding Coherence:** If `liveSessions.get(S)` exists, its `send_file`/`send_message`/`send_poll`/`send_location`/`send_contact`/`react`/`group_info` JID, `chat_history` JID, system preamble, and `meta.json.chatJid` match `registry.findById(S).chatJid`.
+3. **Paused Silence & Disposal:** Pausing `S` disposes `liveSessions.get(S)`, cancels `messageDebouncer`, clears `fallbackActiveSessions`, clears `ChatHistoryBuffer` for its chat, and bumps `sessionEpochs` so queued/in-flight turns cannot re-create `S`, flush progress bubbles, or emit outbound replies.
+4. **Non-Blocking Control Plane & Thinking Coherence:** `SessionGatekeeper.chatLocks` only wraps fast registry/pause/resume decisions; `/stop`, `/deinit-session`, and `/steer` never block behind a queued `/compact`. Concurrent `/think` updates during cold `getOrCreateSession()` merge into `meta.json` and apply to the created session before activation.
+5. **Single Instantiation:** Concurrent `getOrCreateSession(S, ...)` callers share one in-flight creation promise.
 
 ```mermaid
 stateDiagram-v2
@@ -115,6 +122,7 @@ stateDiagram-v2
 | `Locked` | `/init-session <secret> <uuid>` | Valid secret, UUID exists on disk | `ActiveCold` | Disposes prior chat binding if migrating; `resumeSession(uuid, chatJid)`, `catchUpSession(uuid)` |
 | `ActiveCold` | `deliverMessage` / `/session` | `epoch` unchanged | `ActiveWarm` | Single-flight `sessionFactory`, binds `send_file`/`chat_history`/preamble to `chatJid` |
 | `ActiveWarm` / `ActiveCold` | `/deinit-session` | Active session in chat | `Paused` | `pauseSession(id)`, `disposeSession(id)` (bumps epoch, clears fallback/timers), clears `ChatHistoryBuffer` |
+| `ActiveWarm` / `ActiveCold` | `/think <level>` | Valid level (`off\|low\|medium\|high`) | Unchanged | Updates `sessionThinkingLevels`, live `session.setThinkingLevel`, and `meta.json` (preserved across cold `getOrCreateSession`) |
 | `ActiveWarm` | `/init-session <secret> <S>` in `chatB` | `chatB !== chatA` | `ActiveCold` (`chatB`) | Disposes old `chatA` `AgentSession`, updates `registry` + `meta.json` to `chatB` |
 
 ---
@@ -159,41 +167,43 @@ stateDiagram-v2
 
 ---
 
-## SM-4: Turn Execution, Model Fallback, Steering, & Progress Bubble
+## SM-4: Turn Execution, Model Fallback, `/stop`, Steering, & Progress Bubble
 
 ### State Carrier
-- `AgentSessionManager` RAM: `sessionQueues`, `fallbackActiveSessions`, `lastTurnTimestampBySession`, `sessionEpochs`
-- Per-turn locals in `_executeDeliverMessage`: `turnsCount`, `startTime`, `progressSteps`, `progressKey`, `turnFinished`, `progressFlushChain`, `heartbeat`
+- `AgentSessionManager` RAM: `sessionQueues`, `fallbackActiveSessions`, `lastTurnTimestampBySession`, `sessionEpochs`, monotonic `turnCancelEpochs`, `activeProgressMessageIds`, `activeTurnSentTexts`, `recentMessageKeysByChat`
+- Per-turn locals in `_executeDeliverMessage`: `turnsCount`, `startTime`, `progressSteps`, `progressKey`, `turnFinished`, `progressFlushChain`, `heartbeat`, `isStale()`
 
 ### States
-- **Turn:** `Idle` -> `Queued` -> `ExecutingTurn` -> `Settling` -> `Idle`
+- **Turn:** `Idle` -> `Queued` -> `ExecutingTurn` -> `Settling` -> `Idle` (or `Aborted` via `/stop` / `/deinit-session`)
 - **Model:** `PrimaryActive` <-> `FallbackActive`
-- **Progress Bubble:** `SilentDebounce` -> `CreatingBubble` -> `EditingInPlace` -> `CompletedBubble`
+- **Progress Bubble:** `SilentDebounce` -> `CreatingBubble` -> `EditingInPlace` -> `CompletedBubble` (`✅ Completed` or `⏹️ Stopped`)
 
 ### Invariants
-1. **FIFO Per Session:** At most one turn executes per `sessionId` at any time.
-2. **Single Progress Bubble:** At most one `"⏳ Working..."` message is sent per turn; `finally` awaits any in-flight flush before editing to `"✅ Completed"`, and never strands `"⏳ Working..."` after turn completion.
-3. **Synchronous Steer Guard:** `steerSession` calls `session.steer(text)` synchronously while `session.isStreaming` is `true` before any async `markAsRead` yield.
+1. **FIFO Per Session:** At most one turn (or queued compaction) executes per `sessionId` at any time.
+2. **Stale-Epoch & Cancel Fencing:** Every flush (`flushProgress`), heartbeat, fallback transition, final reply chunk, and queued compaction checks `isStale()` (`sessionEpochs` or `turnCancelEpochs` mismatch). `/stop` (`stopSession`) bumps monotonic `turnCancelEpochs`, calls `clearQueue()` + `abort()`, cancels queued `/compact` and idle `runCompaction()`, skips fallback retries, and keeps the session `active`.
+3. **Single Progress Bubble & Non-Stranding Finalization:** At most one `"⏳ Working..."` message is sent per turn; `flushProgress()` never emits a new bubble once `turnFinished || isStale()`; `finally` awaits `progressFlushChain` and edits any sent bubble to `"⏹️ _Stopped_"` when stopped/paused (`isStale()`) or `"✅ _Completed ..._"` when finished cleanly.
+4. **Decoupled Read Receipts & `ACK_REACTION`:** `markAsRead` suppression under `READ_ALL_MESSAGES=true` is controlled explicitly via `deliveryOptions.skipMarkAsRead`, keeping `messageKey` intact so `ACK_REACTION` (set before prompt, cleared in `finally`) and `recentMessageKeysByChat` still operate reliably.
+5. **Synchronous Steer Guard:** `steerSession` calls `session.steer(text)` synchronously while `session.isStreaming` is `true` before any async `markAsRead` yield.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Idle
     Idle --> Queued : "deliverMessage()"
-    Queued --> ExecutingTurn : "prior turn settles & epoch valid"
-    Queued --> Idle : "epoch bumped (paused)"
-    ExecutingTurn --> ExecutingTurn : "primary fails -> setModel(fallback) + retry"
-    ExecutingTurn --> Settling : "prompt resolves/throws"
-    Settling --> Idle : "await progressFlushChain -> edit ✅ -> presence paused"
+    Queued --> ExecutingTurn : "prior turn settles and epochs valid"
+    Queued --> Idle : "epoch or turnCancelEpoch bumped"
+    ExecutingTurn --> ExecutingTurn : "primary fails (not stopped) -> setModel(fallback) + retry"
+    ExecutingTurn --> Settling : "prompt resolves/throws or /stop aborts"
+    Settling --> Idle : "await progressFlushChain -> edit ✅ or ⏹️ -> clear ACK -> presence paused"
 ```
 
 ---
 
-## SM-5: 3-Tier Idle Compaction
+## SM-5: 3-Tier Idle & Manual (`/compact`) Compaction
 
 - **Files:** [compaction-coordinator.ts](../src/compaction-coordinator.ts), [agent-session-manager.ts](../src/agent-session-manager.ts)
-- **State Carrier:** `timers: Map<sessionId, Timeout>`, `sessionTokens: Map<sessionId, number>`
-- **States:** `BelowThreshold` (`tokens < softLimitTokens`), `IdleCountdown` (`tokens >= softLimitTokens`, timer armed), `Compacting` (queued onto `sessionQueues`), `Disposed`.
-- **Transitions:** `recordTurnTokens(id, n)` cancels any prior timer and arms a new `idleMinutes` timer iff `n >= softLimitTokens`. `deliverMessage` and `disposeSession` cancel the active timer. After `session.compact(instructions)`, `sessionTokens` should reflect post-compaction token usage.
+- **State Carrier:** `timers: Map<sessionId, Timeout>`, `sessionTokens: Map<sessionId, number>`, plus `sessionQueues`, `sessionEpochs`, and `turnCancelEpochs` in `AgentSessionManager`.
+- **States:** `BelowThreshold` (`tokens < softLimitTokens`), `IdleCountdown` (`tokens >= softLimitTokens`, timer armed), `Compacting` (queued onto `sessionQueues` via idle `runCompaction` or manual `compactSessionNow`), `Disposed`.
+- **Invariants:** `recordTurnTokens(id, n)` cancels any prior timer and arms a new `idleMinutes` timer iff `n >= softLimitTokens`. Both `deliverMessage` and `compactSessionNow` cancel any active idle timer. Both `runCompaction` and `compactSessionNow` capture `(enqueueEpoch, cancelEpoch)` before awaiting `previous` so `/stop` or `/deinit-session` cancels queued compaction safely, and both refresh `CompactionCoordinator.recordTurnTokens` with post-compaction token usage. `/compact` releases `SessionGatekeeper.chatLocks` immediately after resolving `sessionId` so subsequent `/stop` or `/deinit-session` commands cannot deadlock behind it.
 
 ---
 
@@ -283,7 +293,7 @@ stateDiagram-v2
 1. **Session isolation:** Hook tokens resolve dynamically via `tokenIndex -> sessionId -> registry.findById(sessionId)` so cross-chat migrations automatically route triggers to the live chat.
 2. **Once mutual exclusion:** Concurrent HTTP `POST` requests against the same token are serialized via `inFlightTriggers` and atomic SQLite `recordFire` (`WHERE status = 'active'`); a `once` hook fires at most once (`202` -> `410`/`409`).
 3. **Cooldown & quota guardrails:** `persistent` hooks reject premature triggers with `429 Retry-After` when `now - lastFiredAt < cooldownSeconds * 1000`; active hooks per session are bounded by `MAX_HOOKS_PER_SESSION`.
-4. **Paused silence & catch-up:** Triggers or dead-man timeouts arriving while a session is `paused` enqueue into `pending_hook_events` and deliver with `(catch-up)` upon `catchUpSession()` after `/init-session` resume.
+4. **Paused silence & atomic catch-up:** Triggers or dead-man timeouts arriving while a session is `paused` enqueue into `pending_hook_events` and deliver with `(catch-up)` upon `catchUpSession()` after `/init-session` resume. Each pending event is atomically claimed via `claimEventDelivered(event.id, ...)` (`WHERE delivered_at IS NULL`) immediately before `await onFire(...)`, ensuring a pause or stop mid-catch-up preserves all subsequent undelivered events cleanly without duplicate delivery.
 5. **Shutdown finality:** `stop()` sets `isStopped = true`, clears `expiryTimer` (clamped <= `2^31 - 1` ms), closes the loopback server, and prevents post-stop timeout dispatches.
 
 ```mermaid
@@ -304,6 +314,117 @@ stateDiagram-v2
 | `Active` | `cancelHook(sessionId, hookId)` | `status === 'active'` | `Cancelled` | Removes from `tokenIndex`, updates `expiryTimer` |
 | `Active` | `sweepExpired()` (`expires_at <= now`) | `!isStopped` | `Expired` | Marks `expired`; if `notify_on_timeout && fire_count === 0`, fires or queues timeout alert |
 | `Consumed` / `Cancelled` / `Expired` | `POST /hooks/<token>` | — | Unchanged | Responds `410 Gone` |
+
+---
+
+## SM-11: Chat History Archive, Edit/Revoke Sync, & Media Recall (`ChatHistoryStore`)
+
+### State Carrier
+- SQLite + FTS5 (`DATA_DIR/wa-history.sqlite`): `chat_messages(chat_jid, message_id, text, quoted_text, media_path, is_deleted, edited_at_ms, timestamp_ms, raw_key_json)`, `chat_messages_fts` (synced via `AFTER INSERT`/`DELETE`/`UPDATE` triggers).
+
+### States
+`Absent` -> `Stored` (`is_deleted = 0`, `edited_at_ms IS NULL`) -> `MediaAttached` (`media_path IS NOT NULL`, `is_deleted = 0`) / `Edited` (`edited_at_ms IS NOT NULL`, `is_deleted = 0`) -> `Revoked` (`is_deleted = 1`, `text = '[Message deleted]'`, `media_path = NULL`, `quoted_text = NULL`).
+
+### Invariants
+1. **Strict per-chat isolation:** Every query (`searchMessages`, `rangeMessages`, `aroundMessage`, `getMessageById`, `getArchiveBounds`) scopes strictly by `chat_jid = ?`.
+2. **Revoke finality (no sync/retry resurrection):** Once `is_deleted = 1`, neither `upsertStmt` (retries, `messaging-history.set`, or `backfill`), `applyMessageEdit`, nor `attachMediaPath` may overwrite `[Message deleted]`, restore FTS5 tokens, or re-attach `media_path`.
+3. **Edit monotonicity & sync preservation:** Re-ingesting a longer original body never overwrites an `Edited` row (`edited_at_ms IS NOT NULL`), and out-of-order edits only apply when `edited_at_ms IS NULL OR edited_at_ms <= excluded`.
+4. **Order-independent batch ingestion:** `ingestRawMessages` executes a single SQLite transaction in two passes — base messages & `poll_metadata` first, then protocol mutations (`REVOKE`, `MESSAGE_EDIT`), `pollUpdateMessage`, and `reactionMessage` — so newest-first history-sync batches converge deterministically.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Absent
+    Absent --> Stored : "ingestRawMessages() pass 1 (upsertStmt)"
+    Stored --> MediaAttached : "attachMediaPath() while is_deleted=0"
+    Stored --> Edited : "MESSAGE_EDIT with ts >= edited_at_ms"
+    Edited --> Edited : "newer MESSAGE_EDIT (ts >= edited_at_ms)"
+    MediaAttached --> Edited : "MESSAGE_EDIT (preserves media_path)"
+    Stored --> Revoked : "REVOKE / stubType=REVOKE -> is_deleted=1"
+    MediaAttached --> Revoked : "REVOKE -> clears media_path & FTS"
+    Edited --> Revoked : "REVOKE -> is_deleted=1"
+    Revoked --> Revoked : "upsert / edit / attachMedia blocked"
+```
+
+### Transition Table
+| Current State | Event / Trigger | Guard | Next State | Side Effects |
+|---|---|---|---|---|
+| `Absent` | Base message ingested | Valid `messageId` & text | `Stored` | Inserts `chat_messages` & FTS5 row |
+| `Stored` | Re-sync / retry `upsertStmt` | `is_deleted = 0 && edited_at_ms IS NULL && len(new) > len(old)` | `Stored` | Updates `text` with richer extraction (else keeps existing) |
+| `Stored` / `Edited` | `attachMediaPath()` | `is_deleted = 0` | `MediaAttached` | Sets `media_path` for historical `chat_history` recall |
+| `Stored` / `Edited` | `MESSAGE_EDIT` | `is_deleted = 0 && (edited_at_ms IS NULL \|\| ts >= edited_at_ms)` | `Edited` | Updates `text`, `edited_at_ms`, and `chat_messages_fts` |
+| `Stored` / `MediaAttached` / `Edited` | `REVOKE` (`protocolMessage` or `WAMessageStubType.REVOKE`) | Matching `(chat_jid, message_id)` | `Revoked` | Sets `text='[Message deleted]'`, clears `quoted_text` & `media_path`, sets `is_deleted=1`, refreshes FTS5 |
+
+---
+
+## SM-12: Encrypted Poll Lifecycle & Vote Tallying
+
+### State Carrier
+- SQLite (`wa-history.sqlite`): `poll_metadata(chat_jid, poll_message_id, creator_jid, question, options_json, selectable_count, enc_key_b64, created_at_ms)`, `poll_votes(chat_jid, poll_message_id, voter_jid, voter_name, selected_options_json, updated_at_ms)`
+
+### States
+- **Poll Metadata:** `Unknown` -> `MetadataRegistered` (`enc_key_b64` present for AES-256-GCM decryption).
+- **Per Voter:** `NoVote` -> `Voted` (`selected_options_json` non-empty array) <-> `UnvotedTombstone` (`selected_options_json = '[]'`).
+
+### Invariants
+1. **Creation-before-vote within batch:** Two-pass `ingestRawMessages` persists `poll_metadata` (including outbound `onPollCreated` or inbound `pollCreationMessage*`) before decrypting any `pollUpdateMessage` in the same batch.
+2. **Last-Write-Wins (LWW) monotonicity with unvote tombstones:** Both votes (`selectedOptions.length > 0`) and unvotes (`selectedOptions.length === 0`, stored as `'[]'`) write `updated_at_ms` under `WHERE excluded.updated_at_ms >= poll_votes.updated_at_ms`, preventing older synced votes from resurrecting cleared votes or clobbering newer selections.
+
+```mermaid
+stateDiagram-v2
+    [*] --> NoVote
+    NoVote --> Voted : "decryptPollVote() with >=1 option"
+    Voted --> Voted : "recordPollVote(ts >= updated_at_ms)"
+    Voted --> UnvotedTombstone : "recordPollVote([], ts >= updated_at_ms)"
+    UnvotedTombstone --> Voted : "recordPollVote(opts, ts >= updated_at_ms)"
+```
+
+---
+
+## SM-13: Reaction Tracking, `ACK_REACTION`, & Reaction Shortcuts
+
+### State Carrier
+- SQLite (`wa-history.sqlite`): `message_reactions(chat_jid, message_id, reactor_jid, emoji, updated_at_ms)`
+- Session storage (`DATA_DIR/sessions/<uuid>/storage.sqlite`): `bookmarks(message_id, created_at, sender, body, media_path)`
+- `AgentSessionManager`: `activeProgressMessageIds`, `recentMessageKeysByChat`
+
+### States
+- **Stored Reaction:** `Unreacted` -> `Reacted` (`emoji != ''`) <-> `ClearedTombstone` (`emoji = ''`, hidden from `getReactionsSummary`).
+- **Ephemeral `ACK_REACTION`:** `Idle` -> `AckApplied` (on inbound `ackTargetKey` if configured) -> `AckCleared` (in `finally` block regardless of success, error, or `/stop`).
+- **Reaction Shortcut:** Ignored if session paused/uninitialized -> `StopTurn` (`❌`/`🛑` on active progress bubble), `Bookmark` (`📌` -> SQLite `bookmarks` + `✅` ack), `RetryTurn` (`🔁` on non-deleted user message -> `deliverMessage` with `skipMarkAsRead: true`).
+
+### Invariants
+1. **LWW monotonicity & tombstone hiding:** `recordReaction` uses `WHERE excluded.updated_at_ms >= message_reactions.updated_at_ms` for both non-empty reactions and `emoji = ''` tombstones; `getReactionsSummary` filters `AND emoji != ''`.
+2. **`ACK_REACTION` guaranteed cleanup & independence:** Applied when `ackReaction` and `ackTargetKey` exist (even when `READ_ALL_MESSAGES=true`) and always cleared in `finally`.
+
+---
+
+## SM-14: Session Media Storage & Keyframe Pruning (`MediaManager`)
+
+### State Carrier
+- Disk: `DATA_DIR/sessions/<uuid>/media/<safeId>.<ext>` (images/docs/videos) and `<safeId>-frames/frame-XX.jpg` (ffmpeg-extracted keyframes).
+
+### States
+`Downloading` -> `Validated` (within `maxBytes` / `maxVideoBytes`) -> `Stored` -> (`ExtractingFrames` for video -> `FramesCached`) -> `Pruned` (when total regular files exceed `maxMediaPerSession`).
+
+### Invariants
+1. **Atomic limit enforcement:** Oversized buffers reject before writing to disk; failed or zero-frame `extractVideoFramesWithFfmpeg` runs remove empty `outDir`.
+2. **No orphaned frame directories:** `pruneMedia` tolerates concurrent `ENOENT` stats, deletes both evicted media files beyond `maxMediaPerSession` and their companion `<stem>-frames/` directories, and sweeps any orphaned `*-frames/` directory whose parent media file is absent.
+
+---
+
+## SM-15: SQLite Auth State & Credential Self-Healing
+
+### State Carrier
+- SQLite (`DATA_DIR/baileys-auth/auth.sqlite`, `journal_mode = WAL`, `synchronous = FULL`): `auth_creds(id = 1)`, `auth_keys(category, key_id)`, `creds_backups(id, data, reason, created_at)`, `auth_meta`
+- Disk backups: `DATA_DIR/baileys-auth/backups/auth-<reason>-<stamp>.sqlite` (bounded by `maxBackups`)
+
+### States
+`Uninitialized` -> `LegacyMigrating` (one-time reversible import from `creds.json` + Signal key JSON files if `auth_creds` absent) -> `PrimaryHealthy` (loaded from `auth_creds`) / `SelfHealingFromBackup` (loaded from newest valid `creds_backups` row if primary corrupt) / `FreshInitCreds` (`initAuthCreds()`) -> `Checkpointed` (`snapshotCreds("connection_open")`) -> `ArchivedReset` (on confirmed 401 logout: WAL truncate, `.sqlite` copy to `backups/`, table wipe, fresh `initAuthCreds()`).
+
+### Invariants
+1. **Write atomicity:** Both `saveCreds` (`writeCredsAtomic`) and Signal `keys.set` serialize all payloads before opening `tx.immediate()` transactions so partial serialization errors never land in SQLite.
+2. **Self-healing recovery:** Primary `auth_creds` corruption falls back cleanly across verified `creds_backups` snapshots without forcing an accidental logout/re-pair.
+3. **Closed handle guard:** After `close()`, `saveCreds`, `snapshotCreds`, `keys.get`, `keys.set`, and `keys.clear` become safe no-ops without throwing on a closed DB handle.
 
 ---
 
@@ -360,3 +481,59 @@ stateDiagram-v2
   - *Evidence:* [agent-session-manager.ts:643-650](../src/agent-session-manager.ts#L643-L650)
   - *Reachability:* `steerSession` checked `session.isStreaming` and then awaited `waLink.markAsRead(messageKey)` before calling `session.steer(text)`. If the active turn finished during `markAsRead`, `steer()` ran on an idle session instead of falling back to `deliverMessage`.
   - *Status:* **Fixed** — `steerSession` invokes `session.steer(text)` synchronously while `isStreaming` is `true` before awaiting `markAsRead`; verified in [turn-progress-steer.regression.test.ts](../tests/regressions/turn-progress-steer.regression.test.ts).
+
+---
+
+### Issue 5 (P0): `ChatHistoryStore` Revoked/Edited Sync Resurrection, Reverse-Ordered Batch Loss, & Out-of-Order Poll/Reaction State Regression
+- **Defect 5.1 — Deleted/edited message resurrection & late media attachment on revoked rows:**
+  - *Evidence:* [chat-history-store.ts:163-185](../src/chat-history-store.ts#L163-L185)
+  - *Reachability:* `upsertStmt` unconditionally replaced `text` whenever `length(excluded.text) > length(chat_messages.text)`, so any Baileys retry, `messaging-history.set`, or `chat_history` `backfill` re-ingesting a revoked message (`"[Message deleted]"`) or shortened edit resurrected the pre-delete/pre-edit text and re-indexed it into `chat_messages_fts`. Meanwhile `applyMessageEdit` did not guard against older out-of-order `editedAtMs`, and `attachMediaPath` could attach files onto revoked rows.
+  - *Status:* **Fixed** — guarded `upsertStmt` on `is_deleted = 0 AND edited_at_ms IS NULL`, guarded `editMessageStmt` on `(edited_at_ms IS NULL OR edited_at_ms <= ?)`, and guarded `attachMediaStmt` on `is_deleted = 0`; verified in [history-poll-reaction-state-machine.regression.test.ts](../tests/regressions/history-poll-reaction-state-machine.regression.test.ts).
+- **Defect 5.2 — Single-pass `ingestRawMessages` drops poll votes, edits, and revokes in newest-first sync batches:**
+  - *Evidence:* [chat-history-store.ts:284-413](../src/chat-history-store.ts#L284-L413)
+  - *Reachability:* In a single `messaging-history.set` or backfill batch where `pollUpdateMessage`, `REVOKE`, or `MESSAGE_EDIT` precedes its parent `pollCreationMessage` or base message, single-pass ingestion failed poll decryption (`poll_metadata` missing) or affected 0 rows for revoke/edit.
+  - *Status:* **Fixed** — split `ingestRawMessages` transaction into two passes (Pass 1 base messages + `poll_metadata`; Pass 2 protocol revokes/edits, poll votes, and reactions); verified in [history-poll-reaction-state-machine.regression.test.ts](../tests/regressions/history-poll-reaction-state-machine.regression.test.ts).
+- **Defect 5.3 — Out-of-order timestamp regression & missing unvote/unreact tombstones:**
+  - *Evidence:* [chat-history-store.ts:533-576, 640-681](../src/chat-history-store.ts#L533-L576), [whatsapp-link.ts:546-579](../src/whatsapp-link.ts#L546-L579), [index.ts:127-137](../src/index.ts#L127-L137)
+  - *Reachability:* `recordPollVote` and `recordReaction` overwrote `selected_options_json` / `emoji` unconditionally even when `excluded.updated_at_ms` was older than stored state, and executed `DELETE` on clear (`[]` / `""`) instead of storing a timestamped tombstone — letting older out-of-order updates resurrect cleared votes or reactions. Live `messages.reaction` events also omitted `senderTimestampMs` relative to `Date.now()`.
+  - *Status:* **Fixed** — added LWW `WHERE excluded.updated_at_ms >= ...` update clauses, timestamped empty-selection/empty-emoji tombstones (filtering `emoji != ''` in `getReactionsSummary`), and forwarded normalized `senderTimestampMs` from `messages.reaction`; verified in [history-poll-reaction-state-machine.regression.test.ts](../tests/regressions/history-poll-reaction-state-machine.regression.test.ts).
+
+---
+
+### Issue 6 (P0): `SessionGatekeeper.chatLocks` Control-Plane Head-of-Line Deadlock & Cold-Init `/think` Race
+- **Defect 6.1 — `/compact` queued behind an active turn blocks `/stop`, `/steer`, and `/deinit-session`:**
+  - *Evidence:* [session-gatekeeper.ts:89-115, 265-276](../src/session-gatekeeper.ts#L89-L115)
+  - *Reachability:* Sending `/compact` while a turn ran awaited `agentManager.compactSessionNow()` inside per-`chatJid` `chatLocks`, which itself awaited `sessionQueues` (the active turn). Any subsequent `/stop`, `/steer`, or `/deinit-session` in that chat blocked indefinitely behind `chatLocks` instead of aborting/pausing the running turn.
+  - *Status:* **Fixed** — refactored `SessionGatekeeper.handleMessage()` into two phases so `chatLocks` serializes fast registry transitions and releases immediately before awaiting slow/queued command callbacks (`/compact`, `/session`, `/ollama`, `/stop`, `/think`); verified in [control-plane-state-machine.regression.test.ts](../tests/regressions/control-plane-state-machine.regression.test.ts).
+- **Defect 6.2 — Concurrent `/think` overwritten by cold `getOrCreateSession` `meta.json` write:**
+  - *Evidence:* [agent-session-manager.ts:605-652, 1350-1390](../src/agent-session-manager.ts#L605-L616)
+  - *Reachability:* Calling `/think <level>` while a cold session's `getOrCreateSession` awaited `sessionFactory` updated `meta.json` and `sessionThinkingLevels`, only for `getOrCreateSession` to overwrite `meta.json` with its stale local `meta` object (`piSessionFile`) and initialize the session with the pre-`/think` level.
+  - *Status:* **Fixed** — merged `this.sessionThinkingLevels.get(sessionId)` before `getOrCreateSession` writes `meta.json` and re-applied any updated level via `session.setThinkingLevel` upon factory completion; verified in [control-plane-state-machine.regression.test.ts](../tests/regressions/control-plane-state-machine.regression.test.ts).
+
+---
+
+### Issue 7 (P1): `READ_ALL_MESSAGES` + `ACK_REACTION` Breakage, Progress/Compaction Fencing Gaps, & `HookEngine` Catch-Up Durability Loss
+- **Defect 7.1 — `READ_ALL_MESSAGES=true` silently disables `ACK_REACTION` & message key caching:**
+  - *Evidence:* [index.ts:379, 793-803](../src/index.ts#L379-L435), [agent-session-manager.ts:665-749, 1071-1091](../src/agent-session-manager.ts#L732-L749)
+  - *Reachability:* `createInboundMessageHandler` set `messageKey = readAllMessages ? undefined : rawKey` to avoid duplicate `markAsRead` calls inside `AgentSessionManager`. Passing `undefined` starves `extractAckTargetKey(messageKey)` (`ACK_REACTION`) and `recordInboundMessageKeys` whenever `READ_ALL_MESSAGES=true`.
+  - *Status:* **Fixed** — preserved `messageKey = rawKey` and introduced explicit `deliveryOptions: { skipMarkAsRead }` across `deliverMessage`/`steerSession` and debouncer flushes; verified in [turn-ack-hook-state-machine.regression.test.ts](../tests/regressions/turn-ack-hook-state-machine.regression.test.ts).
+- **Defect 7.2 — `flushProgress`, heartbeat, pause bubble finalization, & `runCompaction` race with `/stop` and `/deinit-session`:**
+  - *Evidence:* [agent-session-manager.ts:771-820, 1024-1059, 1392-1431](../src/agent-session-manager.ts#L771-L820)
+  - *Reachability:* `flushProgress()` and `heartbeat` could send a new `⏳ Working...` bubble into a stopped/paused session; `finalizeProgressBubble()` marked paused sessions `"✅ Completed"` instead of `"⏹️ Stopped"`; `runCompaction()` did not check `turnCancelEpochs` against `/stop`; and `disposeSession`/`disposeAll` deleted `turnCancelEpochs` entries rather than keeping them monotonic.
+  - *Status:* **Fixed** — fenced `flushProgress()`, `heartbeat`, and `runCompaction()` on `isStale()` (`sessionEpochs` & monotonic `turnCancelEpochs`), finalized both stopped and paused bubbles as `"⏹️ _Stopped_"`, and kept `turnCancelEpochs` monotonic; verified in [turn-ack-hook-state-machine.regression.test.ts](../tests/regressions/turn-ack-hook-state-machine.regression.test.ts).
+- **Defect 7.3 — `HookEngine.catchUpSession` marks all pending events delivered before dispatching any:**
+  - *Evidence:* [hook-engine.ts:313-352](../src/hook-engine.ts#L313-L352), [hooks-db.ts:217-240](../src/hooks-db.ts#L217-L240)
+  - *Reachability:* With 2+ queued events in `pending_hook_events`, calling `markEventDelivered` on all rows before iterating `await onFire(...)` permanently dropped subsequent events if `/deinit-session`, `stop()`, or a crash happened during event 1.
+  - *Status:* **Fixed** — added atomic `claimEventDelivered()` (`WHERE delivered_at IS NULL`) and claimed each event inside the dispatch loop immediately prior to `await onFire(...)`; verified in [turn-ack-hook-state-machine.regression.test.ts](../tests/regressions/turn-ack-hook-state-machine.regression.test.ts).
+
+---
+
+### Issue 8 (P2): `MediaManager.pruneMedia` Video Frame Directory Leak & Unfenced Socket Event Handlers
+- **Defect 8.1 — Video keyframe subdirectories (`<safeId>-frames/`) survive `pruneMedia` forever:**
+  - *Evidence:* [media-manager.ts:74-95, 328-354](../src/media-manager.ts#L328-L354)
+  - *Reachability:* `pruneMedia` only unlinked regular files beyond `maxMediaPerSession`, never removing companion `<stem>-frames/` directories or empty failed `outDir` folders, and could abort the scan on a single concurrent `ENOENT` stat.
+  - *Status:* **Fixed** — cleaned up empty `outDir` on failure/zero frames, caught per-entry `stat` `ENOENT`, deleted companion `<stem>-frames/` on file eviction, and swept orphaned `-frames` dirs; verified in [media-prune-socket-fence.regression.test.ts](../tests/regressions/media-prune-socket-fence.regression.test.ts).
+- **Defect 8.2 — Remaining `WhatsAppLink` event listeners lack superseded-socket guard:**
+  - *Evidence:* [whatsapp-link.ts:525-595](../src/whatsapp-link.ts#L525-L595)
+  - *Reachability:* Unlike `connection.update` / `messages.upsert`, `messaging-history.set`, `group-participants.update`, and `groups.update` lacked `if (this.socket !== sock) return;`, allowing late emissions from a superseded socket to trigger group metadata invalidations or history ingestion.
+  - *Status:* **Fixed** — added `if (this.socket !== sock) return;` guards to all three listeners; verified in [media-prune-socket-fence.regression.test.ts](../tests/regressions/media-prune-socket-fence.regression.test.ts).

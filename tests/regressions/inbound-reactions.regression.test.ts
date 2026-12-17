@@ -182,7 +182,8 @@ describe("Inbound Reaction Tracking & Shortcuts Regression Suite", () => {
       waLink,
       undefined,
       { isGroup: true },
-      expect.objectContaining({ id: "user-msg-5" })
+      expect.objectContaining({ id: "user-msg-5" }),
+      { skipMarkAsRead: true }
     );
   });
 });
