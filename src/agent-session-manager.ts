@@ -130,6 +130,9 @@ export function buildDefaultPreamble(
     `To look up past messages in this WhatsApp chat by keyword, time range, or surrounding context, use the 'chat_history' tool.`
   );
   lines.push(
+    `Messages pinned by users with the 📌 reaction shortcut are automatically saved into your session's 'sqlite_storage' 'bookmarks' table.`
+  );
+  lines.push(
     `For long-running or event-driven scripts (Python, Node, Bash, tmux), never block a turn with sleep loops; create a 'hook' tool endpoint, launch detached with 'wapi-hook run <url> -- <cmd>' (or POST to the returned 127.0.0.1 URL), end your turn cleanly, and let the hook wake you up automatically into this chat when done.`
   );
   if (customSystemPrompt) {

@@ -177,5 +177,9 @@ describe("bundled WAPI agent skills", () => {
     for (const skill of skills) {
       expect(promptXml).toContain(`<name>${skill.name}</name>`);
     }
+
+    const sqliteSkill = skills.find((s) => s.name === "sqlite-storage")!;
+    const sqliteContent = fs.readFileSync(sqliteSkill.filePath, "utf8");
+    expect(sqliteContent).toContain("bookmarks");
   });
 });

@@ -6,9 +6,10 @@ description: Persistent per-session structured memory backed by SQLite (`sqlite_
 # Persistent storage
 
 You have a private SQLite database for this conversation (`storage.sqlite`,
-accessed only through the `sqlite_storage` tool). It survives restarts. Nothing
-else can read or write it — it's yours alone. There is no vector search here;
-design real tables and query them with real SQL.
+accessed only through the `sqlite_storage` tool). It survives restarts and is
+isolated to this session (the only platform writer is WAPI's `📌` bookmark
+shortcut into `bookmarks`). There is no vector search here; design real tables
+and query them with real SQL.
 
 ## Before you do anything else in a fresh conversation
 Call `sqlite_storage` with `action: "schema"`. Don't assume what tables exist —
@@ -39,3 +40,9 @@ check. If nothing exists yet, that's normal; design tables as you need them.
   beyond `200` rows or `8000` characters. If `all` reports truncation, narrow
   the query (`WHERE`, `LIMIT`, fewer columns) instead of assuming you saw
   everything.
+
+## User-Pinned Bookmarks (`📌` Reaction Shortcut)
+- When a participant reacts with `📌` on a WhatsApp message in this chat, WAPI
+  automatically upserts that message into `bookmarks(id, message_id, created_at, sender, body, media_path)`.
+- If the user asks about "bookmarks", "pinned messages", or things they saved
+  with `📌`, query `bookmarks` directly via `sqlite_storage` (`action: "all"`).
