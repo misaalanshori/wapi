@@ -186,4 +186,96 @@ describe("Inbound Reaction Tracking & Shortcuts Regression Suite", () => {
       { skipMarkAsRead: true }
     );
   });
+
+  it("preserves saved media, quoted context, and cached group metadata when retrying via 🔁", async () => {
+    registry.createSession(sessionId, chatJid);
+    const imgPath = path.join(tmpDir, "chart.png");
+    await fs.writeFile(imgPath, Buffer.from("fake-png-data"));
+
+    historyStore.ingestRawMessages([
+      {
+        key: { remoteJid: chatJid, participant: "111@s.whatsapp.net", id: "img-retry-1", fromMe: false },
+        pushName: "Alice",
+        messageTimestamp: 1700000600,
+        message: {
+          extendedTextMessage: undefined,
+          imageMessage: {
+            mimetype: "image/png",
+            caption: "Explain this chart",
+            contextInfo: {
+              stanzaId: "q-prev",
+              participant: "222@s.whatsapp.net",
+              quotedMessage: { conversation: "Here are Q4 metrics" },
+            },
+          },
+        },
+      } as any,
+    ]);
+    historyStore.attachMediaPath(chatJid, "img-retry-1", imgPath);
+
+    const deliverSpy = vi.fn().mockResolvedValue("ok");
+    const mockWaLink = {
+      sendPresenceUpdate: vi.fn().mockResolvedValue(undefined),
+      sendMessage: vi.fn(),
+    };
+    const groupMetadataCache = new Map([
+      [
+        chatJid,
+        {
+          count: 5,
+          subject: "Finance Sync",
+          description: "Weekly numbers",
+          admins: ["+628111"],
+          expiresAt: Date.now() + 60_000,
+        },
+      ],
+    ]);
+
+    const handler = createInboundReactionHandler({
+      logger: pino({ level: "silent" }),
+      registry,
+      agentManager: {
+        isActiveProgressMessage: vi.fn().mockReturnValue(false),
+        stopSession: vi.fn(),
+        getSessionDir: vi.fn(),
+        deliverMessage: deliverSpy,
+      },
+      chatHistoryStore: historyStore,
+      waLink: mockWaLink,
+      groupMetadataCache,
+    });
+
+    await handler({
+      chatJid,
+      targetMessageId: "img-retry-1",
+      targetFromMe: false,
+      reactorJid: "111@s.whatsapp.net",
+      fromMe: false,
+      emoji: "🔁",
+      rawKey: { remoteJid: chatJid, id: "img-retry-1", fromMe: false },
+    });
+
+    expect(deliverSpy).toHaveBeenCalledWith(
+      sessionId,
+      chatJid,
+      expect.stringMatching(/\[Replying to \+222: "Here are Q4 metrics"\].*\[Attached Image: "chart\.png" saved at .*\]\nExplain this chart/s),
+      mockWaLink,
+      [
+        {
+          type: "image",
+          data: Buffer.from("fake-png-data").toString("base64"),
+          mimeType: "image/png",
+        },
+      ],
+      {
+        isGroup: true,
+        groupSubject: "Finance Sync",
+        groupDescription: "Weekly numbers",
+        groupAdmins: ["+628111"],
+        participantCount: 5,
+      },
+      expect.objectContaining({ id: "img-retry-1" }),
+      { skipMarkAsRead: true }
+    );
+  });
 });

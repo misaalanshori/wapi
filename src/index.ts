@@ -7,7 +7,7 @@ import fsSync from "fs";
 import { isJidGroup, WAMessageStubType } from "@whiskeysockets/baileys";
 import { loadConfig } from "./config.js";
 import { EchoTracker } from "./echo-tracker.js";
-import { WhatsAppLink, type InboundReactionEvent } from "./whatsapp-link.js";
+import { detectMimeType, WhatsAppLink, type InboundReactionEvent } from "./whatsapp-link.js";
 import { initModelRuntime } from "./model-runtime.js";
 import { SessionRegistry } from "./session-registry.js";
 import { SessionGatekeeper } from "./session-gatekeeper.js";
@@ -82,6 +82,7 @@ export interface InboundReactionHandlerDeps {
   chatHistoryStore: Pick<ChatHistoryStore, "recordReaction" | "getMessageById">;
   waLink: Partial<Pick<WhatsAppLink, "sendMessage" | "sendReaction">> & Pick<WhatsAppLink, "sendPresenceUpdate">;
   debouncer?: Pick<MessageDebouncer, "cancelSession">;
+  groupMetadataCache?: Map<string, GroupMetadataCacheEntry>;
 }
 
 function saveMessageBookmark(
@@ -139,7 +140,7 @@ function saveMessageBookmark(
  * and runs reaction shortcuts (❌/🛑 stop, 📌 bookmark, 🔁 retry) in active sessions only.
  */
 export function createInboundReactionHandler(deps: InboundReactionHandlerDeps) {
-  const { logger, registry, agentManager, chatHistoryStore, waLink, debouncer } = deps;
+  const { logger, registry, agentManager, chatHistoryStore, waLink, debouncer, groupMetadataCache } = deps;
 
   return async (event: InboundReactionEvent): Promise<void> => {
     chatHistoryStore.recordReaction(
@@ -197,22 +198,100 @@ export function createInboundReactionHandler(deps: InboundReactionHandlerDeps) {
         return;
       }
       const isGroup = Boolean(isJidGroup(event.chatJid));
+      const cachedMeta = isGroup ? groupMetadataCache?.get(event.chatJid) : undefined;
+      const freshMeta = cachedMeta && cachedMeta.expiresAt > Date.now() ? cachedMeta : undefined;
+
+      let retryText = stored.text;
+      let retryImages: ImageContent[] | undefined;
+
+      if (stored.mediaPath) {
+        const fileName = path.basename(stored.mediaPath);
+        if (stored.kind === "image") {
+          try {
+            const buf = await fs.readFile(stored.mediaPath);
+            retryImages = [
+              {
+                type: "image",
+                data: buf.toString("base64"),
+                mimeType: detectMimeType(stored.mediaPath),
+              },
+            ];
+            const notice = `[Attached Image: "${fileName}" saved at "${stored.mediaPath}"]`;
+            retryText =
+              stored.text && stored.text !== "[Image]" && stored.text !== "[User sent an image]"
+                ? `${notice}\n${stored.text}`
+                : notice;
+          } catch {
+            retryText = `[Attached Image: "${fileName}" saved at "${stored.mediaPath}"]\n${stored.text}`;
+          }
+        } else if (stored.kind === "video") {
+          const framesDir = path.join(
+            path.dirname(stored.mediaPath),
+            `${path.parse(stored.mediaPath).name}-frames`
+          );
+          try {
+            const frameEntries = (await fs.readdir(framesDir))
+              .filter((f) => /^frame-\d+\.jpg$/i.test(f))
+              .sort()
+              .slice(0, 4);
+            const loadedFrames: ImageContent[] = [];
+            for (const f of frameEntries) {
+              const fBuf = await fs.readFile(path.join(framesDir, f));
+              loadedFrames.push({
+                type: "image",
+                data: fBuf.toString("base64"),
+                mimeType: "image/jpeg",
+              });
+            }
+            if (loadedFrames.length > 0) {
+              retryImages = loadedFrames;
+            }
+          } catch {
+            // companion frames optional / pruned
+          }
+          const notice = `[Attached Video: "${fileName}" saved at "${stored.mediaPath}"]`;
+          retryText =
+            stored.text && stored.text !== "[Video]" ? `${notice}\n${stored.text}` : notice;
+        } else if (stored.kind === "document") {
+          const notice = `[Attached Document: "${fileName}" saved at "${stored.mediaPath}"]`;
+          retryText = `${notice}\n${stored.text}`;
+        }
+      }
+
       const retryPrompt = formatUserPromptWithAttribution({
-        text: stored.text,
+        text: retryText,
         senderName: stored.senderName ?? undefined,
         senderPhone: stored.senderPhone ?? undefined,
         senderLid: stored.senderLid ?? undefined,
         isGroup,
+        groupSubject: freshMeta?.subject,
         messageId: stored.messageId,
+        quoted: stored.quotedText
+          ? {
+              participant: stored.quotedAuthor ?? undefined,
+              text: stored.quotedText,
+            }
+          : undefined,
       });
+
+      const preambleInfo = freshMeta
+        ? {
+            isGroup,
+            groupSubject: freshMeta.subject,
+            groupDescription: freshMeta.description,
+            groupAdmins: freshMeta.admins,
+            participantCount: freshMeta.count,
+          }
+        : { isGroup };
+
       try {
         await agentManager.deliverMessage(
           activeSession.id,
           event.chatJid,
           retryPrompt,
           waLink as any,
-          undefined,
-          { isGroup },
+          retryImages,
+          preambleInfo,
           stored.rawKey,
           { skipMarkAsRead: true }
         );
@@ -943,6 +1022,7 @@ export async function main() {
     chatHistoryStore,
     waLink,
     debouncer: messageDebouncer,
+    groupMetadataCache,
   });
 
   const shutdown = async (signal: string) => {
