@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""wapi-render — Render local HTML, stdin HTML, or live URLs to PDF or PNG/JPEG via Playwright Chromium."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+SUPPORTED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg"}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="wapi-render",
+        description="Render an HTML file, URL, or stdin HTML ('-') to PDF or PNG/JPEG using Playwright Chromium.",
+    )
+    parser.add_argument(
+        "input",
+        help="Input source: local HTML path, http(s) URL, or '-' to read HTML from stdin.",
+    )
+    parser.add_argument(
+        "output",
+        help="Output file path (.pdf, .png, .jpg, or .jpeg).",
+    )
+    parser.add_argument("--width", type=int, default=1280, help="Viewport width in px (default: 1280).")
+    parser.add_argument("--height", type=int, default=800, help="Viewport height in px (default: 800).")
+    parser.add_argument("--full-page", action="store_true", help="Capture full scrollable page for screenshots.")
+    parser.add_argument("--wait-ms", type=int, default=0, help="Extra wait time in ms after load (default: 0).")
+    parser.add_argument("--format", default="A4", help="PDF page format (default: A4).")
+    parser.add_argument("--landscape", action="store_true", help="Use landscape orientation for PDF output.")
+    parser.add_argument("--scale", type=float, default=1.0, help="Device scale factor / PDF scale (default: 1.0).")
+    parser.add_argument("--margin", default="12mm", help="Uniform PDF page margin (default: 12mm).")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate arguments and print resolved render configuration JSON without launching Chromium.",
+    )
+    return parser
+
+
+def resolve_source_kind(raw_input: str) -> str:
+    if raw_input == "-":
+        return "stdin"
+    lower = raw_input.lower()
+    if lower.startswith("http://") or lower.startswith("https://") or lower.startswith("file://"):
+        return "url"
+    return "file"
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    out_path = Path(args.output)
+    ext = out_path.suffix.lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        print(
+            f"Unsupported output extension '{ext}'. Use one of: {', '.join(sorted(SUPPORTED_EXTENSIONS))}",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.width <= 0 or args.height <= 0:
+        print("--width and --height must be positive integers.", file=sys.stderr)
+        return 2
+
+    source_kind = resolve_source_kind(args.input)
+    resolved_input = args.input
+    if source_kind == "file":
+        in_path = Path(args.input).resolve()
+        if not in_path.exists():
+            print(f"Input file not found: {in_path}", file=sys.stderr)
+            return 2
+        resolved_input = in_path.as_uri()
+
+    mode = "pdf" if ext == ".pdf" else "screenshot"
+    config = {
+        "sourceKind": source_kind,
+        "input": resolved_input,
+        "output": str(out_path.resolve()),
+        "mode": mode,
+        "width": args.width,
+        "height": args.height,
+        "fullPage": bool(args.full_page),
+        "waitMs": max(0, args.wait_ms),
+        "format": args.format,
+        "landscape": bool(args.landscape),
+        "scale": args.scale,
+        "margin": args.margin,
+    }
+
+    if args.dry_run:
+        print(json.dumps(config, indent=2))
+        return 0
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        print(f"Playwright Python package is not available: {exc}", file=sys.stderr)
+        return 1
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    stdin_html = sys.stdin.read() if source_kind == "stdin" else None
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+        try:
+            device_scale = args.scale if mode == "screenshot" and args.scale > 0 else 1.0
+            context = browser.new_context(
+                viewport={"width": args.width, "height": args.height},
+                device_scale_factor=device_scale,
+            )
+            page = context.new_page()
+            if stdin_html is not None:
+                page.set_content(stdin_html, wait_until="networkidle")
+            else:
+                page.goto(resolved_input, wait_until="networkidle")
+
+            if args.wait_ms > 0:
+                page.wait_for_timeout(args.wait_ms)
+
+            if mode == "pdf":
+                page.pdf(
+                    path=str(out_path),
+                    format=args.format,
+                    landscape=bool(args.landscape),
+                    print_background=True,
+                    scale=args.scale if 0.1 <= args.scale <= 2.0 else 1.0,
+                    margin={
+                        "top": args.margin,
+                        "right": args.margin,
+                        "bottom": args.margin,
+                        "left": args.margin,
+                    },
+                )
+            else:
+                img_type = "jpeg" if ext in {".jpg", ".jpeg"} else "png"
+                page.screenshot(
+                    path=str(out_path),
+                    full_page=bool(args.full_page),
+                    type=img_type,
+                )
+        finally:
+            browser.close()
+
+    print(f"Rendered {mode} to {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

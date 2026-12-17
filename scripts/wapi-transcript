@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""wapi-transcript — Extract and clean video subtitles/transcripts or metadata via yt-dlp."""
+
+import argparse
+import html
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+TIMESTAMP_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}\s*-->\s*\d{1,2}:\d{2}")
+INLINE_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def clean_subtitle_text(raw: str) -> str:
+    lines: list[str] = []
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        upper = line.upper()
+        if (
+            upper == "WEBVTT"
+            or upper.startswith("WEBVTT ")
+            or upper.startswith("KIND:")
+            or upper.startswith("LANGUAGE:")
+            or upper.startswith("STYLE")
+            or upper.startswith("REGION")
+            or upper.startswith("NOTE")
+            or line.isdigit()
+            or TIMESTAMP_RE.match(line)
+        ):
+            continue
+
+        cleaned = INLINE_TAG_RE.sub("", line)
+        cleaned = html.unescape(cleaned).replace("\u00a0", " ")
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned:
+            continue
+
+        if lines:
+            prev = lines[-1]
+            if cleaned == prev:
+                continue
+            if cleaned.startswith(prev):
+                lines[-1] = cleaned
+                continue
+            if prev.startswith(cleaned):
+                continue
+
+        lines.append(cleaned)
+
+    return "\n".join(lines)
+
+
+def pick_best_vtt(vtt_files: list[Path], langs: list[str]) -> Path | None:
+    if not vtt_files:
+        return None
+    for lang in langs:
+        token = f".{lang.lower()}."
+        matches = [f for f in vtt_files if token in f.name.lower()]
+        if matches:
+            return sorted(matches)[0]
+    return sorted(vtt_files)[0]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="wapi-transcript",
+        description="Fetch and clean subtitles/transcripts or video metadata from YouTube and other yt-dlp URLs.",
+    )
+    parser.add_argument("url", nargs="?", help="Video URL supported by yt-dlp.")
+    parser.add_argument(
+        "--clean-vtt",
+        dest="clean_vtt",
+        help="Clean a local .vtt subtitle file offline without calling yt-dlp.",
+    )
+    parser.add_argument(
+        "--lang",
+        default="en,id",
+        help="Comma-separated subtitle language priority list (default: en,id).",
+    )
+    parser.add_argument("--out", help="Write transcript/info output to a file instead of stdout.")
+    parser.add_argument(
+        "--info",
+        action="store_true",
+        help="Fetch compact video metadata JSON instead of transcript text.",
+    )
+    parser.add_argument(
+        "--max-chars",
+        type=int,
+        default=0,
+        help="Optional character limit for returned output (0 = unlimited).",
+    )
+    return parser
+
+
+def write_output(text: str, out_file: str | None, max_chars: int) -> None:
+    final = text
+    if max_chars > 0 and len(final) > max_chars:
+        final = final[: max(0, max_chars - 15)].rstrip() + "\n...[truncated]"
+
+    if out_file:
+        out_path = Path(out_file)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            final + ("\n" if final and not final.endswith("\n") else ""),
+            encoding="utf-8",
+            newline="\n",
+        )
+        print(f"Wrote output ({len(final)} chars) to {out_path}")
+    else:
+        print(final)
+
+
+def resolve_yt_dlp_cmd() -> list[str]:
+    exe = shutil.which("yt-dlp")
+    if exe:
+        return [exe]
+    return [sys.executable, "-m", "yt_dlp"]
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if args.clean_vtt:
+        vtt_path = Path(args.clean_vtt)
+        if not vtt_path.exists():
+            print(f"VTT file not found: {vtt_path}", file=sys.stderr)
+            return 2
+        cleaned = clean_subtitle_text(vtt_path.read_text(encoding="utf-8", errors="replace"))
+        write_output(cleaned, args.out, args.max_chars)
+        return 0
+
+    if not args.url:
+        print("Provide a video URL or pass --clean-vtt <path>.", file=sys.stderr)
+        return 2
+
+    yt_dlp = resolve_yt_dlp_cmd()
+
+    if args.info:
+        proc = subprocess.run(
+            yt_dlp + ["--dump-single-json", "--no-playlist", "--skip-download", args.url],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            print(proc.stderr.strip() or "yt-dlp metadata lookup failed", file=sys.stderr)
+            return proc.returncode or 1
+
+        try:
+            raw_meta = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            print(proc.stdout)
+            return 0
+
+        summary = {
+            "title": raw_meta.get("title"),
+            "uploader": raw_meta.get("uploader") or raw_meta.get("channel"),
+            "duration_string": raw_meta.get("duration_string"),
+            "duration": raw_meta.get("duration"),
+            "upload_date": raw_meta.get("upload_date"),
+            "webpage_url": raw_meta.get("webpage_url") or args.url,
+            "available_subtitles": sorted(list((raw_meta.get("subtitles") or {}).keys())),
+            "available_auto_captions": sorted(list((raw_meta.get("automatic_captions") or {}).keys())),
+            "description": raw_meta.get("description"),
+        }
+        write_output(json.dumps(summary, indent=2, ensure_ascii=False), args.out, args.max_chars)
+        return 0
+
+    langs = [x.strip() for x in args.lang.split(",") if x.strip()] or ["en", "id"]
+    with tempfile.TemporaryDirectory(prefix="wapi-sub-") as tmpdir:
+        out_tpl = str(Path(tmpdir) / "sub.%(ext)s")
+        cmd = yt_dlp + [
+            "--no-playlist",
+            "--skip-download",
+            "--write-sub",
+            "--write-auto-sub",
+            "--sub-langs",
+            ",".join(langs),
+            "--sub-format",
+            "vtt",
+            "-o",
+            out_tpl,
+            args.url,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        vtts = list(Path(tmpdir).glob("*.vtt"))
+        best = pick_best_vtt(vtts, langs)
+        if not best:
+            msg = proc.stderr.strip() or f"No subtitles available for URL: {args.url}"
+            print(msg, file=sys.stderr)
+            return proc.returncode or 1
+
+        cleaned = clean_subtitle_text(best.read_text(encoding="utf-8", errors="replace"))
+        if not cleaned:
+            print("Subtitle track was empty after cleaning.", file=sys.stderr)
+            return 1
+        write_output(cleaned, args.out, args.max_chars)
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
