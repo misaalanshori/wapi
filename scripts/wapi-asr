@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Offline speech-to-text transcription helper using WAPI's shared ASR daemon or faster-whisper directly."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+def parse_bool_env(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    norm = raw.strip().lower()
+    if norm in ("false", "0", "off", "no"):
+        return False
+    if norm in ("true", "1", "yes", "on"):
+        return True
+    return default
+
+
+def format_timestamp(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="wapi-asr",
+        description=(
+            "Transcribe an audio or video file offline using WAPI's shared Whisper large-v3-turbo "
+            "CPU engine (or direct faster-whisper fallback when the daemon is not running)."
+        ),
+    )
+    parser.add_argument("input", help="Path to audio or video file (ogg, opus, m4a, mp3, wav, mp4, webm, etc.)")
+    parser.add_argument(
+        "--lang",
+        default=None,
+        help="ISO-639-1 language code (e.g. en, id) or 'auto' for auto-detection (default: ASR_DEFAULT_LANGUAGE or auto)",
+    )
+    parser.add_argument("--prompt", default=None, help="Optional initial prompt hint (names, terms, domain vocab)")
+    parser.add_argument("--timestamps", action="store_true", help="Format output lines with [MM:SS --> MM:SS] timestamps")
+    parser.add_argument("--json", action="store_true", help="Emit full structured JSON result")
+    parser.add_argument("--out", default=None, help="Write formatted output to a file path")
+    parser.add_argument(
+        "--direct",
+        action="store_true",
+        help="Bypass the loopback ASR daemon and run faster-whisper directly in-process",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print resolved options as JSON and exit without running transcription",
+    )
+    return parser
+
+
+def resolve_language(flag_val: str | None) -> str | None:
+    if flag_val is not None:
+        cleaned = flag_val.strip()
+        if not cleaned or cleaned.lower() == "auto":
+            return None
+        return cleaned
+    env_val = (os.environ.get("ASR_DEFAULT_LANGUAGE") or "").strip()
+    if not env_val or env_val.lower() == "auto":
+        return None
+    return env_val
+
+
+def transcribe_via_daemon(port: int, audio_path: str, language: str | None, prompt: str | None) -> dict | None:
+    url = f"http://127.0.0.1:{port}/transcribe"
+    payload = json.dumps(
+        {
+            "audioPath": audio_path,
+            "language": language,
+            "initialPrompt": prompt,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            data.setdefault("backend", "daemon")
+            return data
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            err_json = json.loads(body)
+            msg = err_json.get("error") or body
+        except Exception:
+            msg = body or str(exc)
+        raise RuntimeError(f"ASR daemon returned HTTP {exc.code}: {msg}") from exc
+    except urllib.error.URLError:
+        return None
+
+
+def transcribe_direct(audio_path: str, language: str | None, prompt: str | None, model_path: str, compute_type: str, cpu_threads: int) -> dict:
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    model_dir = Path(model_path)
+    if not model_dir.is_dir():
+        raise RuntimeError(f"Offline ASR model directory not found: {model_dir}")
+
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        raise RuntimeError(
+            "faster-whisper is not installed in this Python environment (was the image built with ENABLE_ASR=false?)"
+        ) from exc
+
+    model = WhisperModel(
+        str(model_dir),
+        device="cpu",
+        compute_type=compute_type,
+        cpu_threads=cpu_threads,
+        num_workers=1,
+        local_files_only=True,
+    )
+    segments_iter, info = model.transcribe(
+        audio_path,
+        language=language,
+        task="transcribe",
+        beam_size=5,
+        vad_filter=True,
+        condition_on_previous_text=False,
+        initial_prompt=prompt,
+    )
+    materialized = [
+        {
+            "start": round(float(seg.start), 3),
+            "end": round(float(seg.end), 3),
+            "text": seg.text.strip(),
+        }
+        for seg in segments_iter
+    ]
+    full_text = " ".join(seg["text"] for seg in materialized if seg["text"]).strip()
+    return {
+        "text": full_text,
+        "language": (getattr(info, "language", "") or ""),
+        "languageProbability": round(float(getattr(info, "language_probability", 0.0) or 0.0), 4),
+        "durationSeconds": round(float(getattr(info, "duration", 0.0) or 0.0), 3),
+        "segments": materialized,
+        "backend": "direct",
+    }
+
+
+def format_result(result: dict, as_json: bool, with_timestamps: bool) -> str:
+    if as_json:
+        return json.dumps(result, indent=2, ensure_ascii=False)
+    if with_timestamps:
+        segments = result.get("segments") or []
+        lines = [
+            f"[{format_timestamp(seg['start'])} --> {format_timestamp(seg['end'])}] {seg['text']}"
+            for seg in segments
+            if (seg.get("text") or "").strip()
+        ]
+        if lines:
+            return "\n".join(lines)
+    return (result.get("text") or "").strip()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    input_raw = (args.input or "").strip()
+    if not input_raw:
+        print("Error: input path must not be empty.", file=sys.stderr)
+        return 2
+
+    language = resolve_language(args.lang)
+    prompt = args.prompt.strip() if isinstance(args.prompt, str) and args.prompt.strip() else None
+    enabled = parse_bool_env("ASR_ENABLED", True)
+    port = int(os.environ.get("ASR_PORT", "18791") or "18791")
+    model_path = os.environ.get("ASR_MODEL_PATH", "/opt/models/whisper-large-v3-turbo-ct2")
+    compute_type = os.environ.get("ASR_COMPUTE_TYPE", "int8")
+    cpu_threads = max(1, int(os.environ.get("ASR_CPU_THREADS", "6") or "6"))
+
+    resolved_input = str(Path(input_raw).expanduser().resolve())
+
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "dryRun": True,
+                    "enabled": enabled,
+                    "input": resolved_input,
+                    "language": language,
+                    "prompt": prompt,
+                    "timestamps": bool(args.timestamps),
+                    "json": bool(args.json),
+                    "out": str(Path(args.out).resolve()) if args.out else None,
+                    "direct": bool(args.direct),
+                    "daemonUrl": None if (args.direct or port <= 0) else f"http://127.0.0.1:{port}/transcribe",
+                    "modelPath": model_path,
+                    "computeType": compute_type,
+                    "cpuThreads": cpu_threads,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if not enabled:
+        print("Error: Offline ASR is disabled (ASR_ENABLED=false).", file=sys.stderr)
+        return 2
+
+    if not Path(resolved_input).is_file():
+        print(f"Error: Input file not found: {resolved_input}", file=sys.stderr)
+        return 2
+
+    try:
+        result = None
+        if not args.direct and port > 0:
+            result = transcribe_via_daemon(port, resolved_input, language, prompt)
+        if result is None:
+            result = transcribe_direct(
+                resolved_input,
+                language,
+                prompt,
+                model_path,
+                compute_type,
+                cpu_threads,
+            )
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    rendered = format_result(result, as_json=bool(args.json), with_timestamps=bool(args.timestamps))
+
+    if args.out:
+        out_path = Path(args.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(rendered + ("\n" if rendered else ""))
+        print(
+            f"Wrote transcription ({result.get('language') or 'unknown'}, "
+            f"{result.get('durationSeconds', 0)}s) to {out_path}"
+        )
+        return 0
+
+    if rendered:
+        print(rendered)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

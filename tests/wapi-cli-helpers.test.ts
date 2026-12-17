@@ -152,6 +152,61 @@ describe("embedded wapi-* CLI helpers and Dockerfile utilities", () => {
     expect(capped.stdout).toContain("...[truncated]");
   });
 
+  it("wapi-asr and wapi-asr-worker.py support --help, --dry-run, and valid argument handling", () => {
+    const helpRes = runHelper("scripts/wapi-asr", ["--help"]);
+    expect(helpRes.status).toBe(0);
+    expect(helpRes.stdout).toContain("wapi-asr");
+    expect(helpRes.stdout).toContain("large-v3-turbo");
+
+    const sampleAudio = path.join(tmpDir, "note.ogg");
+    const outTxt = path.join(tmpDir, "out.txt");
+    const dryRes = runHelper("scripts/wapi-asr", [
+      sampleAudio,
+      "--lang",
+      "id",
+      "--prompt",
+      "WAPI project",
+      "--timestamps",
+      "--out",
+      outTxt,
+      "--dry-run",
+    ]);
+    expect(dryRes.status).toBe(0);
+    const parsed = JSON.parse(dryRes.stdout);
+    expect(parsed.dryRun).toBe(true);
+    expect(parsed.language).toBe("id");
+    expect(parsed.prompt).toBe("WAPI project");
+    expect(parsed.timestamps).toBe(true);
+    expect(parsed.out).toBe(path.resolve(outTxt));
+
+    const autoDry = runHelper("scripts/wapi-asr", [sampleAudio, "--lang", "auto", "--direct", "--dry-run"]);
+    expect(autoDry.status).toBe(0);
+    const parsedAuto = JSON.parse(autoDry.stdout);
+    expect(parsedAuto.language).toBeNull();
+    expect(parsedAuto.direct).toBe(true);
+    expect(parsedAuto.daemonUrl).toBeNull();
+
+    const missingFile = runHelper("scripts/wapi-asr", [path.join(tmpDir, "missing.ogg")]);
+    expect(missingFile.status).toBe(2);
+    expect(missingFile.stderr).toContain("Input file not found");
+
+    const workerDry = runHelper("scripts/wapi-asr-worker.py", [
+      "--model-path",
+      tmpDir,
+      "--compute-type",
+      "int8",
+      "--cpu-threads",
+      "4",
+      "--dry-run",
+    ]);
+    expect(workerDry.status).toBe(0);
+    const parsedWorker = JSON.parse(workerDry.stdout);
+    expect(parsedWorker.computeType).toBe("int8");
+    expect(parsedWorker.cpuThreads).toBe(4);
+    expect(parsedWorker.offline).toBe(true);
+    expect(parsedWorker.task).toBe("transcribe");
+  });
+
   it("embeds all Groups 1-3 packages and wapi-* helpers in Dockerfile with executable permissions", () => {
     const dockerfile = fs.readFileSync(path.resolve("Dockerfile"), "utf8");
 
@@ -185,7 +240,13 @@ describe("embedded wapi-* CLI helpers and Dockerfile utilities", () => {
     }
 
     // Syntax check python scripts in-memory cleanly (avoids writing __pycache__)
-    for (const script of ["scripts/wapi-render", "scripts/wapi-tts", "scripts/wapi-transcript"]) {
+    for (const script of [
+      "scripts/wapi-render",
+      "scripts/wapi-tts",
+      "scripts/wapi-transcript",
+      "scripts/wapi-asr",
+      "scripts/wapi-asr-worker.py",
+    ]) {
       const code = `import ast, pathlib; ast.parse(pathlib.Path(r"${path.resolve(script)}").read_text(encoding="utf-8"))`;
       expect(() => execFileSync(PY, ["-c", code])).not.toThrow();
     }

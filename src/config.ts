@@ -6,6 +6,19 @@ export interface CompactionConfig {
   tailRatio: number;
 }
 
+export interface AsrConfig {
+  enabled: boolean;
+  modelPath: string;
+  computeType: string;
+  cpuThreads: number;
+  defaultLanguage?: string;
+  maxAudioSeconds: number;
+  maxAudioBytes: number;
+  idleUnloadMinutes: number;
+  port: number;
+  groupWakeWords: string[];
+}
+
 export interface AppConfig {
   secretWord: string;
   provider: string;
@@ -35,6 +48,7 @@ export interface AppConfig {
   ollamaHost?: string;
   opendesignBaseUrl?: string;
   compaction: CompactionConfig;
+  asr: AsrConfig;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -169,6 +183,58 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       : 3,
   };
 
+  const asrEnabledRaw = env.ASR_ENABLED?.trim().toLowerCase();
+  const asrEnabled =
+    asrEnabledRaw === undefined || asrEnabledRaw === ""
+      ? true
+      : ["true", "1", "yes", "on"].includes(asrEnabledRaw);
+  const asrModelPath = env.ASR_MODEL_PATH?.trim() || "/opt/models/whisper-large-v3-turbo-ct2";
+  const asrComputeType = env.ASR_COMPUTE_TYPE?.trim() || "int8";
+  const parsedCpuThreads = env.ASR_CPU_THREADS ? Number.parseInt(env.ASR_CPU_THREADS, 10) : Number.NaN;
+  const asrCpuThreads =
+    Number.isFinite(parsedCpuThreads) && parsedCpuThreads >= 1 ? parsedCpuThreads : 6;
+  const asrDefaultLanguageRaw = env.ASR_DEFAULT_LANGUAGE?.trim();
+  const asrDefaultLanguage =
+    asrDefaultLanguageRaw && asrDefaultLanguageRaw.toLowerCase() !== "auto"
+      ? asrDefaultLanguageRaw
+      : undefined;
+  const parsedMaxAudioSec = env.ASR_MAX_AUDIO_SECONDS
+    ? Number.parseInt(env.ASR_MAX_AUDIO_SECONDS, 10)
+    : Number.NaN;
+  const asrMaxAudioSeconds =
+    Number.isFinite(parsedMaxAudioSec) && parsedMaxAudioSec >= 10 ? parsedMaxAudioSec : 600;
+  const parsedMaxAudioMb = env.ASR_MAX_AUDIO_MB
+    ? Number.parseInt(env.ASR_MAX_AUDIO_MB, 10)
+    : Number.NaN;
+  const asrMaxAudioBytes =
+    (Number.isFinite(parsedMaxAudioMb) && parsedMaxAudioMb >= 1 ? parsedMaxAudioMb : 25) *
+    1024 *
+    1024;
+  const parsedIdleUnload = env.ASR_IDLE_UNLOAD_MINUTES
+    ? Number.parseInt(env.ASR_IDLE_UNLOAD_MINUTES, 10)
+    : Number.NaN;
+  const asrIdleUnloadMinutes =
+    Number.isFinite(parsedIdleUnload) && parsedIdleUnload >= 0 ? parsedIdleUnload : 10;
+  const parsedAsrPort = env.ASR_PORT ? Number.parseInt(env.ASR_PORT, 10) : Number.NaN;
+  const asrPort = Number.isFinite(parsedAsrPort) && parsedAsrPort >= 0 ? parsedAsrPort : 18791;
+  const asrGroupWakeWords = (env.ASR_GROUP_WAKE_WORDS ?? "")
+    .split(",")
+    .map((w) => w.trim().toLowerCase())
+    .filter((w) => w.length > 0);
+
+  const asr: AsrConfig = {
+    enabled: asrEnabled,
+    modelPath: asrModelPath,
+    computeType: asrComputeType,
+    cpuThreads: asrCpuThreads,
+    defaultLanguage: asrDefaultLanguage,
+    maxAudioSeconds: asrMaxAudioSeconds,
+    maxAudioBytes: asrMaxAudioBytes,
+    idleUnloadMinutes: asrIdleUnloadMinutes,
+    port: asrPort,
+    groupWakeWords: asrGroupWakeWords,
+  };
+
   return {
     secretWord: secretWord!,
     provider: provider!,
@@ -198,5 +264,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ollamaHost,
     opendesignBaseUrl,
     compaction,
+    asr,
   };
 }

@@ -221,7 +221,6 @@ describe("loadConfig", () => {
     process.env.PROVIDER_API_KEY = "key";
     process.env.PROVIDER_MODEL_ID = "model";
     delete process.env.ACK_REACTION;
-
     expect(loadConfig().ackReaction).toBeUndefined();
 
     process.env.ACK_REACTION = "  👀  ";
@@ -229,5 +228,57 @@ describe("loadConfig", () => {
 
     process.env.ACK_REACTION = "   ";
     expect(loadConfig().ackReaction).toBeUndefined();
+  });
+
+  it("loads ASR config with defaults and custom overrides", () => {
+    process.env.SECRET_WORD = "secret";
+    process.env.PROVIDER = "mock";
+    process.env.PROVIDER_API_KEY = "key";
+    process.env.PROVIDER_MODEL_ID = "model";
+    delete process.env.ASR_ENABLED;
+    delete process.env.ASR_MODEL_PATH;
+    delete process.env.ASR_COMPUTE_TYPE;
+    delete process.env.ASR_CPU_THREADS;
+    delete process.env.ASR_DEFAULT_LANGUAGE;
+    delete process.env.ASR_MAX_AUDIO_SECONDS;
+    delete process.env.ASR_MAX_AUDIO_MB;
+    delete process.env.ASR_IDLE_UNLOAD_MINUTES;
+    delete process.env.ASR_PORT;
+    delete process.env.ASR_GROUP_WAKE_WORDS;
+
+    const defaults = loadConfig().asr;
+    expect(defaults.enabled).toBe(true);
+    expect(defaults.modelPath).toBe("/opt/models/whisper-large-v3-turbo-ct2");
+    expect(defaults.computeType).toBe("int8");
+    expect(defaults.cpuThreads).toBe(6);
+    expect(defaults.defaultLanguage).toBeUndefined();
+    expect(defaults.maxAudioSeconds).toBe(600);
+    expect(defaults.maxAudioBytes).toBe(25 * 1024 * 1024);
+    expect(defaults.idleUnloadMinutes).toBe(10);
+    expect(defaults.port).toBe(18791);
+    expect(defaults.groupWakeWords).toEqual([]);
+
+    process.env.ASR_ENABLED = "false";
+    process.env.ASR_MODEL_PATH = "/custom/model";
+    process.env.ASR_COMPUTE_TYPE = "float32";
+    process.env.ASR_CPU_THREADS = "4";
+    process.env.ASR_DEFAULT_LANGUAGE = "id";
+    process.env.ASR_MAX_AUDIO_SECONDS = "180";
+    process.env.ASR_MAX_AUDIO_MB = "12";
+    process.env.ASR_IDLE_UNLOAD_MINUTES = "0";
+    process.env.ASR_PORT = "19999";
+    process.env.ASR_GROUP_WAKE_WORDS = "Hey Jarvis, Halo WAPI , ";
+
+    const custom = loadConfig().asr;
+    expect(custom.enabled).toBe(false);
+    expect(custom.modelPath).toBe("/custom/model");
+    expect(custom.computeType).toBe("float32");
+    expect(custom.cpuThreads).toBe(4);
+    expect(custom.defaultLanguage).toBe("id");
+    expect(custom.maxAudioSeconds).toBe(180);
+    expect(custom.maxAudioBytes).toBe(12 * 1024 * 1024);
+    expect(custom.idleUnloadMinutes).toBe(0);
+    expect(custom.port).toBe(19999);
+    expect(custom.groupWakeWords).toEqual(["hey jarvis", "halo wapi"]);
   });
 });
