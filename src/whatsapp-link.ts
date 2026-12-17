@@ -525,6 +525,7 @@ export class WhatsAppLink {
     });
 
     sock.ev.on("messaging-history.set", async (data: { messages?: any[] }) => {
+      if (this.socket !== sock) return;
       if (this.onHistoryMessages && Array.isArray(data?.messages) && data.messages.length > 0) {
         try {
           await this.onHistoryMessages(data.messages);
@@ -586,12 +587,14 @@ export class WhatsAppLink {
     });
 
     sock.ev.on("group-participants.update", (update: { id: string }) => {
+      if (this.socket !== sock) return;
       if (update?.id && this.onGroupUpdate) {
         this.onGroupUpdate(update.id);
       }
     });
 
     sock.ev.on("groups.update", (updates: any[]) => {
+      if (this.socket !== sock) return;
       if (Array.isArray(updates) && this.onGroupUpdate) {
         for (const u of updates) {
           if (u?.id) {

@@ -87,8 +87,12 @@ export async function extractVideoFramesWithFfmpeg(
       .filter((f) => /^frame-\d+\.jpg$/i.test(f))
       .sort()
       .slice(0, maxFrames);
+    if (files.length === 0) {
+      await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+    }
     return files.map((f) => path.join(outDir, f));
   } catch {
+    await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
     return [];
   }
 }
@@ -328,24 +332,38 @@ export class MediaManager {
   private async pruneMedia(sessionId: string): Promise<void> {
     const mediaDir = this.getMediaDir(sessionId);
     try {
-      const files = await fs.readdir(mediaDir);
+      const entries = await fs.readdir(mediaDir);
       const mediaFiles: { name: string; mtime: number }[] = [];
+      const frameDirs: string[] = [];
 
-      for (const file of files) {
-        const filePath = path.join(mediaDir, file);
-        const stat = await fs.stat(filePath);
+      for (const entry of entries) {
+        const entryPath = path.join(mediaDir, entry);
+        const stat = await fs.stat(entryPath).catch(() => null);
+        if (!stat) continue;
         if (stat.isFile()) {
-          mediaFiles.push({ name: file, mtime: stat.mtimeMs });
+          mediaFiles.push({ name: entry, mtime: stat.mtimeMs });
+        } else if (stat.isDirectory() && entry.endsWith("-frames")) {
+          frameDirs.push(entry);
         }
       }
 
       // Sort newest first
       mediaFiles.sort((a, b) => b.mtime - a.mtime);
 
-      if (mediaFiles.length > this.maxMediaPerSession) {
-        const toDelete = mediaFiles.slice(this.maxMediaPerSession);
-        for (const f of toDelete) {
-          await fs.unlink(path.join(mediaDir, f.name)).catch(() => {});
+      const keptFiles = mediaFiles.slice(0, this.maxMediaPerSession);
+      const toDelete = mediaFiles.slice(this.maxMediaPerSession);
+
+      for (const f of toDelete) {
+        await fs.unlink(path.join(mediaDir, f.name)).catch(() => {});
+        const stem = path.parse(f.name).name;
+        await fs.rm(path.join(mediaDir, `${stem}-frames`), { recursive: true, force: true }).catch(() => {});
+      }
+
+      const survivingStems = new Set(keptFiles.map((f) => path.parse(f.name).name));
+      for (const dirName of frameDirs) {
+        const stem = dirName.slice(0, -"-frames".length);
+        if (!survivingStems.has(stem)) {
+          await fs.rm(path.join(mediaDir, dirName), { recursive: true, force: true }).catch(() => {});
         }
       }
     } catch {
