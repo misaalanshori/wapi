@@ -53,6 +53,16 @@ export interface PollCreatedEvent {
   messageSecret: Uint8Array;
 }
 
+export interface InboundReactionEvent {
+  chatJid: string;
+  targetMessageId: string;
+  targetFromMe: boolean;
+  reactorJid: string;
+  fromMe: boolean;
+  emoji: string;
+  rawKey: proto.IMessageKey;
+}
+
 export interface WhatsAppLinkOptions {
   authDir: string;
   echoTracker: EchoTracker;
@@ -61,6 +71,7 @@ export interface WhatsAppLinkOptions {
   onHistoryMessages?: (messages: proto.IWebMessageInfo[]) => Promise<void> | void;
   onMessageUpdates?: (updates: any[]) => Promise<void> | void;
   onPollCreated?: (event: PollCreatedEvent) => void;
+  onReaction?: (event: InboundReactionEvent) => Promise<void> | void;
   onReady?: () => void;
   onGroupUpdate?: (chatJid: string) => void;
   qrHttpPort?: number;
@@ -134,6 +145,7 @@ export class WhatsAppLink {
   private readonly onHistoryMessages?: (messages: proto.IWebMessageInfo[]) => Promise<void> | void;
   private readonly onMessageUpdates?: (updates: any[]) => Promise<void> | void;
   private readonly onPollCreated?: (event: PollCreatedEvent) => void;
+  private readonly onReaction?: (event: InboundReactionEvent) => Promise<void> | void;
   private readonly onReady?: () => void;
   private readonly onGroupUpdate?: (chatJid: string) => void;
   private readonly qrHttpPort?: number;
@@ -162,6 +174,7 @@ export class WhatsAppLink {
     this.onHistoryMessages = options.onHistoryMessages;
     this.onMessageUpdates = options.onMessageUpdates;
     this.onPollCreated = options.onPollCreated;
+    this.onReaction = options.onReaction;
     this.onReady = options.onReady;
     this.onGroupUpdate = options.onGroupUpdate;
     this.qrHttpPort = options.qrHttpPort;
@@ -485,6 +498,41 @@ export class WhatsAppLink {
           await this.onMessageUpdates(updates);
         } catch (err) {
           this.logger.debug({ err }, "Failed to process message updates");
+        }
+      }
+    });
+
+    sock.ev.on("messages.reaction", async (reactions: any[]) => {
+      if (this.socket !== sock || !this.onReaction || !Array.isArray(reactions)) return;
+      for (const item of reactions) {
+        try {
+          const reactionMsgId = item?.reaction?.key?.id;
+          if (reactionMsgId && this.echoTracker.isSelfEcho(reactionMsgId)) {
+            continue;
+          }
+          const targetKey = item?.key;
+          const chatJid = targetKey?.remoteJid || item?.reaction?.key?.remoteJid;
+          const targetMessageId = targetKey?.id;
+          if (!chatJid || !targetMessageId) continue;
+
+          const reactionKey = item?.reaction?.key;
+          const fromMe = Boolean(reactionKey?.fromMe);
+          const reactorJid =
+            (fromMe && sock.user?.id ? sock.user.id : reactionKey?.participant || reactionKey?.remoteJid) ||
+            targetKey?.participant ||
+            chatJid;
+
+          await this.onReaction({
+            chatJid,
+            targetMessageId,
+            targetFromMe: Boolean(targetKey?.fromMe),
+            reactorJid,
+            fromMe,
+            emoji: String(item?.reaction?.text ?? "").trim(),
+            rawKey: targetKey,
+          });
+        } catch (err) {
+          this.logger.debug({ err, item }, "Failed to process inbound reaction");
         }
       }
     });

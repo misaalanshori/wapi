@@ -50,6 +50,11 @@ export function formatHelpMessage(): string {
     "",
     "*Tips*",
     "• In groups with 3+ participants, `@mention` the bot or swipe-reply to one of its messages to run commands or chat (e.g. `@bot /help`).",
+    "",
+    "*Reaction Shortcuts*",
+    "• React ❌ or 🛑 on an active `⏳ Working...` progress bubble — Abort the running turn (same as `/stop`).",
+    "• React 📌 on any message — Bookmark it into this session's SQLite `bookmarks` table for later recall.",
+    "• React 🔁 on a previous message — Re-run / retry that message as a fresh prompt.",
   ].join("\n");
 }
 

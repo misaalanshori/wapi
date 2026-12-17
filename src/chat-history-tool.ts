@@ -155,9 +155,20 @@ function formatMessageLine(
     }
   }
 
+  let reactionsPart = "";
+  if (store && !msg.isDeleted) {
+    const reactions = store.getReactionsSummary(msg.chatJid, msg.messageId);
+    if (reactions.length > 0) {
+      const rxText = reactions
+        .map((r) => (r.count > 1 ? `${r.emoji}×${r.count}` : r.emoji))
+        .join(", ");
+      reactionsPart = ` [Reactions: ${rxText}]`;
+    }
+  }
+
   const editedPart = msg.editedAtMs && !msg.isDeleted ? " (edited)" : "";
   const mediaPart = msg.mediaPath ? ` [file: ${msg.mediaPath}]` : "";
-  return `- [${timeStr} | id:${msg.messageId}] ${author}${replyPart}: ${body}${pollPart}${editedPart}${mediaPart}`;
+  return `- [${timeStr} | id:${msg.messageId}] ${author}${replyPart}: ${body}${pollPart}${reactionsPart}${editedPart}${mediaPart}`;
 }
 
 function formatResultsResponse(

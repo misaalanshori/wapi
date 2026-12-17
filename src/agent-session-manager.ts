@@ -223,6 +223,7 @@ export class AgentSessionManager {
   private readonly sessionEpochs = new Map<string, number>();
   private readonly turnCancelEpochs = new Map<string, number>();
   private readonly sessionThinkingLevels = new Map<string, ThinkingLevelOption>();
+  private readonly activeProgressMessageIds = new Map<string, { chatJid: string; messageId: string }>();
   private readonly recentMessageKeysByChat = new Map<string, Map<string, { key: any; text: string }>>();
 
   private getEpoch(sessionId: string): number {
@@ -764,6 +765,7 @@ export class AgentSessionManager {
             if (!progressKey) {
               const msgId = await waLink.sendMessage(chatJid, progressText);
               progressKey = { remoteJid: chatJid, id: msgId, fromMe: true };
+              this.activeProgressMessageIds.set(sessionId, { chatJid, messageId: msgId });
             } else if (typeof (waLink as any).editMessage === "function") {
               await (waLink as any).editMessage(chatJid, progressKey, progressText);
             }
@@ -990,6 +992,9 @@ export class AgentSessionManager {
       clearInterval(heartbeat);
       await progressFlushChain;
       await finalizeProgressBubble();
+      if (progressKey && this.activeProgressMessageIds.get(sessionId)?.messageId === progressKey.id) {
+        this.activeProgressMessageIds.delete(sessionId);
+      }
       if (shouldAck) {
         await (waLink as any).sendReaction(chatJid, ackTargetKey, "").catch(() => {});
       }
@@ -1037,6 +1042,11 @@ export class AgentSessionManager {
   isSessionStreaming(sessionId: string): boolean {
     const session = this.liveSessions.get(sessionId);
     return Boolean(session && (session as any).isStreaming);
+  }
+
+  isActiveProgressMessage(sessionId: string, messageId: string): boolean {
+    const active = this.activeProgressMessageIds.get(sessionId);
+    return Boolean(active && active.messageId === messageId);
   }
 
   async steerSession(
@@ -1364,6 +1374,7 @@ export class AgentSessionManager {
     this.bumpEpoch(sessionId);
     this.turnCancelEpochs.delete(sessionId);
     this.sessionThinkingLevels.delete(sessionId);
+    this.activeProgressMessageIds.delete(sessionId);
     this.compactionCoordinator?.cancelTimer(sessionId);
     this.fallbackActiveSessions.delete(sessionId);
     this.sessionChatJids.delete(sessionId);
@@ -1393,6 +1404,7 @@ export class AgentSessionManager {
     this.liveSessions.clear();
     this.turnCancelEpochs.clear();
     this.sessionThinkingLevels.clear();
+    this.activeProgressMessageIds.clear();
     this.fallbackActiveSessions.clear();
     this.sessionChatJids.clear();
     this.sessionSenders.clear();

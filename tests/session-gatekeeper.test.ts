@@ -268,6 +268,10 @@ describe("SessionGatekeeper", () => {
         expect(decision.text).toContain("/ollama status");
         expect(decision.text).toContain("/ollama models");
         expect(decision.text).toContain("/ollama info");
+        expect(decision.text).toContain("*Reaction Shortcuts*");
+        expect(decision.text).toContain("❌");
+        expect(decision.text).toContain("📌");
+        expect(decision.text).toContain("🔁");
         expect(decision.text).not.toContain(SECRET);
       }
     });

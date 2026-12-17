@@ -250,6 +250,15 @@ export class ChatHistoryStore {
         updated_at_ms         INTEGER NOT NULL,
         PRIMARY KEY (chat_jid, poll_message_id, voter_jid)
       );
+
+      CREATE TABLE IF NOT EXISTS message_reactions (
+        chat_jid      TEXT NOT NULL,
+        message_id    TEXT NOT NULL,
+        reactor_jid   TEXT NOT NULL,
+        emoji         TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (chat_jid, message_id, reactor_jid)
+      );
     `);
 
     const cols = this.db.prepare("PRAGMA table_info(chat_messages)").all() as { name: string }[];
@@ -293,6 +302,27 @@ export class ChatHistoryStore {
         const unwrapped = unwrapMessageContent(raw.message);
         if (unwrapped?.pollUpdateMessage) {
           this.processPollUpdateMessage(raw, meJids);
+          continue;
+        }
+        if (unwrapped?.reactionMessage?.key?.id) {
+          const rxKey = unwrapped.reactionMessage.key;
+          const targetId = rxKey.id!;
+          const rxChatJid = raw.key?.remoteJid || rxKey.remoteJid;
+          const reactorRaw =
+            (raw.key?.fromMe && meJids[0] ? meJids[0] : raw.key?.participant || raw.key?.remoteJid) ||
+            rxChatJid;
+          if (rxChatJid && reactorRaw) {
+            const tsMs = unwrapped.reactionMessage.senderTimestampMs
+              ? Number(unwrapped.reactionMessage.senderTimestampMs)
+              : normalizeMessageTimestampMs((raw as any).messageTimestamp);
+            this.recordReaction(
+              rxChatJid,
+              targetId,
+              reactorRaw,
+              unwrapped.reactionMessage.text ?? "",
+              tsMs
+            );
+          }
           continue;
         }
 
@@ -488,6 +518,51 @@ export class ChatHistoryStore {
     if (!chatJid || !messageId) return false;
     const info = this.revokeMessageStmt.run(chatJid, messageId);
     return info.changes > 0;
+  }
+
+  recordReaction(
+    chatJid: string,
+    messageId: string,
+    reactorJid: string,
+    emoji: string,
+    updatedAtMs: number = Date.now()
+  ): void {
+    if (!chatJid || !messageId || !reactorJid) return;
+    const normalizedReactor = jidNormalizedUser(reactorJid);
+    const trimmedEmoji = emoji.trim();
+    if (!trimmedEmoji) {
+      this.db
+        .prepare(
+          `DELETE FROM message_reactions WHERE chat_jid = ? AND message_id = ? AND reactor_jid = ?`
+        )
+        .run(chatJid, messageId, normalizedReactor);
+      return;
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO message_reactions (chat_jid, message_id, reactor_jid, emoji, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(chat_jid, message_id, reactor_jid) DO UPDATE SET
+           emoji = excluded.emoji,
+           updated_at_ms = CASE
+             WHEN excluded.updated_at_ms >= message_reactions.updated_at_ms THEN excluded.updated_at_ms
+             ELSE message_reactions.updated_at_ms
+           END`
+      )
+      .run(chatJid, messageId, normalizedReactor, trimmedEmoji, updatedAtMs);
+  }
+
+  getReactionsSummary(chatJid: string, messageId: string): Array<{ emoji: string; count: number }> {
+    return this.db
+      .prepare(
+        `SELECT emoji, COUNT(*) AS count
+         FROM message_reactions
+         WHERE chat_jid = ? AND message_id = ?
+         GROUP BY emoji
+         ORDER BY count DESC, emoji ASC`
+      )
+      .all(chatJid, messageId) as Array<{ emoji: string; count: number }>;
   }
 
   recordPollMetadata(params: {

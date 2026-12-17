@@ -632,4 +632,52 @@ describe("WhatsAppLink message handling", () => {
     );
     expect(echoTracker.isSelfEcho(contactId)).toBe(true);
   });
+
+  it("forwards inbound messages.reaction events and skips self-echo reactions", async () => {
+    const receivedReactions: any[] = [];
+    const link = new WhatsAppLink({
+      authDir: "./test-auth",
+      echoTracker,
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+      onReaction: (evt) => {
+        receivedReactions.push(evt);
+      },
+    });
+    link.attachSocketEvents(mockSocket);
+
+    echoTracker.track("rx-self-1");
+
+    events.emit("messages.reaction", [
+      {
+        key: { remoteJid: "group-1@g.us", id: "target-1", fromMe: false },
+        reaction: {
+          text: "👀",
+          key: { remoteJid: "group-1@g.us", id: "rx-self-1", fromMe: true },
+        },
+      },
+      {
+        key: { remoteJid: "group-1@g.us", id: "target-2", fromMe: true },
+        reaction: {
+          text: "📌",
+          key: {
+            remoteJid: "group-1@g.us",
+            participant: "628111@s.whatsapp.net",
+            id: "rx-user-1",
+            fromMe: false,
+          },
+        },
+      },
+    ]);
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(receivedReactions).toHaveLength(1);
+    expect(receivedReactions[0]).toMatchObject({
+      chatJid: "group-1@g.us",
+      targetMessageId: "target-2",
+      targetFromMe: true,
+      reactorJid: "628111@s.whatsapp.net",
+      emoji: "📌",
+    });
+  });
 });

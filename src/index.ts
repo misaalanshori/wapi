@@ -3,10 +3,11 @@ import path from "path";
 import fs from "fs/promises";
 import { fileURLToPath } from "url";
 import Database from "better-sqlite3";
+import fsSync from "fs";
 import { isJidGroup, WAMessageStubType } from "@whiskeysockets/baileys";
 import { loadConfig } from "./config.js";
 import { EchoTracker } from "./echo-tracker.js";
-import { WhatsAppLink } from "./whatsapp-link.js";
+import { WhatsAppLink, type InboundReactionEvent } from "./whatsapp-link.js";
 import { initModelRuntime } from "./model-runtime.js";
 import { SessionRegistry } from "./session-registry.js";
 import { SessionGatekeeper } from "./session-gatekeeper.js";
@@ -52,6 +53,151 @@ export function applyWhatsAppMessageUpdates(
       }
     }
   }
+}
+
+export interface InboundReactionHandlerDeps {
+  logger: pino.Logger;
+  registry: Pick<SessionRegistry, "findActiveByChatJid">;
+  agentManager: Pick<
+    AgentSessionManager,
+    "isActiveProgressMessage" | "stopSession" | "getSessionDir" | "deliverMessage"
+  >;
+  chatHistoryStore: Pick<ChatHistoryStore, "recordReaction" | "getMessageById">;
+  waLink: Partial<Pick<WhatsAppLink, "sendMessage" | "sendReaction">> & Pick<WhatsAppLink, "sendPresenceUpdate">;
+  debouncer?: Pick<MessageDebouncer, "cancelSession">;
+}
+
+function saveMessageBookmark(
+  sessionDir: string,
+  stored: {
+    messageId: string;
+    senderName: string | null;
+    senderPhone: string | null;
+    senderLid: string | null;
+    text: string;
+    mediaPath: string | null;
+  }
+): void {
+  fsSync.mkdirSync(sessionDir, { recursive: true });
+  const dbPath = path.join(sessionDir, "storage.sqlite");
+  const db = new Database(dbPath);
+  try {
+    db.pragma("journal_mode = WAL");
+    db.pragma("busy_timeout = 5000");
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS bookmarks (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id TEXT UNIQUE NOT NULL,
+        created_at TEXT NOT NULL,
+        sender     TEXT,
+        body       TEXT NOT NULL,
+        media_path TEXT
+      );
+    `);
+    const sender =
+      stored.senderName ||
+      stored.senderPhone ||
+      (stored.senderLid ? `@${stored.senderLid}` : null);
+    db.prepare(
+      `INSERT INTO bookmarks (message_id, created_at, sender, body, media_path)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(message_id) DO UPDATE SET
+         sender = COALESCE(excluded.sender, bookmarks.sender),
+         body = excluded.body,
+         media_path = COALESCE(excluded.media_path, bookmarks.media_path)`
+    ).run(
+      stored.messageId,
+      new Date().toISOString(),
+      sender,
+      stored.text,
+      stored.mediaPath ?? null
+    );
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Handles inbound WhatsApp emoji reactions: records reaction counts in history storage
+ * and runs reaction shortcuts (❌/🛑 stop, 📌 bookmark, 🔁 retry) in active sessions only.
+ */
+export function createInboundReactionHandler(deps: InboundReactionHandlerDeps) {
+  const { logger, registry, agentManager, chatHistoryStore, waLink, debouncer } = deps;
+
+  return async (event: InboundReactionEvent): Promise<void> => {
+    chatHistoryStore.recordReaction(
+      event.chatJid,
+      event.targetMessageId,
+      event.reactorJid,
+      event.emoji
+    );
+
+    if (!event.emoji) {
+      return;
+    }
+
+    const activeSession = registry.findActiveByChatJid(event.chatJid);
+    if (!activeSession) {
+      return;
+    }
+
+    // 1. ❌ or 🛑 on active progress bubble -> abort active turn without pausing session
+    if (
+      (event.emoji === "❌" || event.emoji === "🛑") &&
+      agentManager.isActiveProgressMessage(activeSession.id, event.targetMessageId)
+    ) {
+      debouncer?.cancelSession(activeSession.id);
+      const { stopped } = await agentManager.stopSession(activeSession.id);
+      if (stopped && typeof waLink.sendMessage === "function") {
+        await waLink
+          .sendMessage(event.chatJid, "🛑 Stopped the active turn via reaction shortcut.")
+          .catch(() => {});
+      }
+      return;
+    }
+
+    // 2. 📌 on any archived message -> bookmark into session storage.sqlite
+    if (event.emoji === "📌") {
+      const stored = chatHistoryStore.getMessageById(event.chatJid, event.targetMessageId);
+      if (!stored || stored.isDeleted) return;
+
+      try {
+        saveMessageBookmark(agentManager.getSessionDir(activeSession.id), stored);
+        if (typeof waLink.sendReaction === "function") {
+          await waLink.sendReaction(event.chatJid, stored.rawKey ?? event.rawKey, "✅").catch(() => {});
+        }
+      } catch (err) {
+        logger.error({ err, sessionId: activeSession.id }, "Failed to bookmark message from reaction");
+      }
+      return;
+    }
+
+    // 3. 🔁 on a user message -> retry/re-deliver prompt to the agent
+    if (event.emoji === "🔁") {
+      const stored = chatHistoryStore.getMessageById(event.chatJid, event.targetMessageId);
+      if (!stored || stored.fromMe || stored.isDeleted || !stored.text.trim()) {
+        return;
+      }
+      const isGroup = Boolean(isJidGroup(event.chatJid));
+      const retryPrompt = formatUserPromptWithAttribution({
+        text: stored.text,
+        senderName: stored.senderName ?? undefined,
+        senderPhone: stored.senderPhone ?? undefined,
+        senderLid: stored.senderLid ?? undefined,
+        isGroup,
+        messageId: stored.messageId,
+      });
+      await agentManager.deliverMessage(
+        activeSession.id,
+        event.chatJid,
+        retryPrompt,
+        waLink as any,
+        undefined,
+        { isGroup },
+        stored.rawKey
+      );
+    }
+  };
 }
 
 export interface GroupMetadataCacheEntry {
@@ -639,6 +785,7 @@ export async function main() {
   const groupMetadataCache = new Map<string, GroupMetadataCacheEntry>();
 
   let inboundHandler: (msg: ExtractedMessage, sock: any) => Promise<void>;
+  let reactionHandler: (event: InboundReactionEvent) => Promise<void>;
 
   waLink = new WhatsAppLink({
     authDir,
@@ -665,6 +812,7 @@ export async function main() {
         encKey: poll.messageSecret,
       });
     },
+    onReaction: (event) => reactionHandler(event),
     onMessage: (msg, sock) => inboundHandler(msg, sock),
     qrHttpPort: config.qrHttpPort,
     readAllMessages: config.readAllMessages,
@@ -682,6 +830,15 @@ export async function main() {
     groupMetadataCache,
     debouncer: messageDebouncer,
     readAllMessages: config.readAllMessages,
+  });
+
+  reactionHandler = createInboundReactionHandler({
+    logger,
+    registry,
+    agentManager,
+    chatHistoryStore,
+    waLink,
+    debouncer: messageDebouncer,
   });
 
   const shutdown = async (signal: string) => {
