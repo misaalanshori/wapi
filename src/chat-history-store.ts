@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
-import type { proto } from "@whiskeysockets/baileys";
-import { extractMessageInfo } from "./message-extractor.js";
+import { proto } from "@whiskeysockets/baileys";
+import { extractMessageInfo, extractMessageText } from "./message-extractor.js";
 
 export interface StoredChatMessage {
   rowid: number;
@@ -17,6 +17,8 @@ export interface StoredChatMessage {
   quotedText: string | null;
   timestampMs: number;
   mediaPath: string | null;
+  isDeleted: boolean;
+  editedAtMs: number | null;
   rawKey: proto.IMessageKey;
 }
 
@@ -119,6 +121,8 @@ export class ChatHistoryStore {
   private readonly db: Database.Database;
   private readonly upsertStmt: Database.Statement;
   private readonly attachMediaStmt: Database.Statement;
+  private readonly editMessageStmt: Database.Statement;
+  private readonly revokeMessageStmt: Database.Statement;
 
   constructor(dbPathOrDb: string | Database.Database) {
     if (typeof dbPathOrDb === "string") {
@@ -133,6 +137,12 @@ export class ChatHistoryStore {
 
     this.attachMediaStmt = this.db.prepare(
       `UPDATE chat_messages SET media_path = ? WHERE chat_jid = ? AND message_id = ?`
+    );
+    this.editMessageStmt = this.db.prepare(
+      `UPDATE chat_messages SET text = ?, edited_at_ms = ? WHERE chat_jid = ? AND message_id = ? AND is_deleted = 0`
+    );
+    this.revokeMessageStmt = this.db.prepare(
+      `UPDATE chat_messages SET text = '[Message deleted]', quoted_text = NULL, media_path = NULL, is_deleted = 1 WHERE chat_jid = ? AND message_id = ?`
     );
 
     this.upsertStmt = this.db.prepare(`
@@ -168,6 +178,8 @@ export class ChatHistoryStore {
         timestamp_ms  INTEGER NOT NULL,
         raw_key_json  TEXT NOT NULL,
         media_path    TEXT,
+        is_deleted    INTEGER NOT NULL DEFAULT 0,
+        edited_at_ms  INTEGER,
         UNIQUE(chat_jid, message_id)
       );
 
@@ -205,6 +217,12 @@ export class ChatHistoryStore {
     if (!cols.some((c) => c.name === "media_path")) {
       this.db.exec(`ALTER TABLE chat_messages ADD COLUMN media_path TEXT;`);
     }
+    if (!cols.some((c) => c.name === "is_deleted")) {
+      this.db.exec(`ALTER TABLE chat_messages ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0;`);
+    }
+    if (!cols.some((c) => c.name === "edited_at_ms")) {
+      this.db.exec(`ALTER TABLE chat_messages ADD COLUMN edited_at_ms INTEGER;`);
+    }
   }
 
   ingestRawMessages(rawMessages: proto.IWebMessageInfo[]): number {
@@ -213,6 +231,26 @@ export class ChatHistoryStore {
     let ingested = 0;
     const runTx = this.db.transaction((items: proto.IWebMessageInfo[]) => {
       for (const raw of items) {
+        const rawProto =
+          raw.message?.protocolMessage ?? raw.message?.editedMessage?.message?.protocolMessage;
+        const chatJid = raw.key?.remoteJid;
+        if (rawProto && chatJid && rawProto.key?.id) {
+          if (rawProto.type === proto.Message.ProtocolMessage.Type.REVOKE) {
+            this.revokeMessageStmt.run(chatJid, rawProto.key.id);
+            continue;
+          }
+          if (rawProto.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT && rawProto.editedMessage) {
+            const editedText = extractMessageText({ message: rawProto.editedMessage } as any);
+            if (editedText) {
+              const editedAtMs = rawProto.timestampMs
+                ? normalizeMessageTimestampMs(rawProto.timestampMs)
+                : normalizeMessageTimestampMs((raw as any).messageTimestamp);
+              this.editMessageStmt.run(editedText, editedAtMs, chatJid, rawProto.key.id);
+            }
+            continue;
+          }
+        }
+
         const extracted = extractMessageInfo(raw);
         if (!extracted || !extracted.messageId) continue;
 
@@ -367,6 +405,23 @@ export class ChatHistoryStore {
     return info.changes > 0;
   }
 
+  applyMessageEdit(
+    chatJid: string,
+    messageId: string,
+    newText: string,
+    editedAtMs: number = Date.now()
+  ): boolean {
+    if (!chatJid || !messageId || !newText || !newText.trim()) return false;
+    const info = this.editMessageStmt.run(newText, editedAtMs, chatJid, messageId);
+    return info.changes > 0;
+  }
+
+  applyMessageRevoke(chatJid: string, messageId: string): boolean {
+    if (!chatJid || !messageId) return false;
+    const info = this.revokeMessageStmt.run(chatJid, messageId);
+    return info.changes > 0;
+  }
+
   getMessageById(chatJid: string, messageId: string): StoredChatMessage | null {
     const row = this.db
       .prepare(`SELECT * FROM chat_messages WHERE chat_jid = ? AND message_id = ? LIMIT 1`)
@@ -445,6 +500,8 @@ export class ChatHistoryStore {
       quotedText: row.quoted_text,
       timestampMs: row.timestamp_ms,
       mediaPath: row.media_path ?? null,
+      isDeleted: Boolean(row.is_deleted),
+      editedAtMs: row.edited_at_ms ?? null,
       rawKey,
     };
   }

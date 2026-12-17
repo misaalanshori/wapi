@@ -539,4 +539,30 @@ describe("WhatsAppLink message handling", () => {
     );
     expect(echoTracker.isSelfEcho(pollId)).toBe(true);
   });
+
+  it("forwards messages.update events to onMessageUpdates callback", async () => {
+    const capturedUpdates: any[] = [];
+    const link = new WhatsAppLink({
+      authDir: "./test-auth",
+      echoTracker,
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+      onMessageUpdates: (u) => {
+        capturedUpdates.push(...u);
+      },
+    });
+
+    link.attachSocketEvents(mockSocket);
+
+    events.emit("messages.update", [
+      {
+        key: { remoteJid: "chat-1@s.whatsapp.net", id: "orig-1", fromMe: false },
+        update: { message: null, messageStubType: 1 },
+      },
+    ]);
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(capturedUpdates).toHaveLength(1);
+    expect(capturedUpdates[0].key.id).toBe("orig-1");
+  });
 });

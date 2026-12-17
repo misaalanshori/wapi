@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import Database from "better-sqlite3";
+import { proto, WAMessageStubType } from "@whiskeysockets/baileys";
 import { ChatHistoryStore } from "../src/chat-history-store.js";
+import { applyWhatsAppMessageUpdates } from "../src/index.js";
 
 describe("ChatHistoryStore", () => {
   let db: Database.Database;
@@ -196,6 +198,109 @@ describe("ChatHistoryStore", () => {
       );
     } finally {
       migratedStore.close();
+    }
+  });
+
+  it("syncs MESSAGE_EDIT and REVOKE updates, re-indexing/scrubbing FTS5 and handling legacy schemas", () => {
+    const legacyDb = new Database(":memory:");
+    legacyDb.exec(`
+      CREATE TABLE chat_messages (
+        rowid         INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_jid      TEXT NOT NULL,
+        message_id    TEXT NOT NULL,
+        sender_jid    TEXT NOT NULL,
+        sender_name   TEXT,
+        sender_phone  TEXT,
+        sender_lid    TEXT,
+        from_me       INTEGER NOT NULL DEFAULT 0,
+        kind          TEXT NOT NULL,
+        text          TEXT NOT NULL,
+        quoted_author TEXT,
+        quoted_text   TEXT,
+        timestamp_ms  INTEGER NOT NULL,
+        raw_key_json  TEXT NOT NULL,
+        UNIQUE(chat_jid, message_id)
+      );
+    `);
+    const s = new ChatHistoryStore(legacyDb);
+    try {
+      s.ingestRawMessages([
+        makeMsg({ id: "e1", pushName: "Alice", text: "Deploy at alphatime", tsSec: 1700001000 }),
+        makeMsg({ id: "r1", pushName: "Bob", text: "Secret passwordxyz", tsSec: 1700001100 }),
+      ]);
+      s.attachMediaPath(chatA, "r1", "/data/sessions/s1/media/secret.jpg");
+
+      // Edit via protocol message
+      s.ingestRawMessages([
+        {
+          key: { remoteJid: chatA, id: "proto-edit-1", fromMe: false },
+          messageTimestamp: 1700001200,
+          message: {
+            protocolMessage: {
+              type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT,
+              key: { remoteJid: chatA, id: "e1", fromMe: false },
+              timestampMs: 1700001200000,
+              editedMessage: { conversation: "Deploy at betatime" },
+            },
+          },
+        } as any,
+      ]);
+
+      const edited = s.getMessageById(chatA, "e1");
+      expect(edited?.text).toBe("Deploy at betatime");
+      expect(edited?.editedAtMs).toBe(1700001200000);
+      expect(edited?.isDeleted).toBe(false);
+      expect(s.searchMessages({ chatJid: chatA, query: "alphatime" })).toHaveLength(0);
+      expect(s.searchMessages({ chatJid: chatA, query: "betatime" })).toHaveLength(1);
+
+      // Revoke via protocol message scrubs text, FTS index, and mediaPath
+      s.ingestRawMessages([
+        {
+          key: { remoteJid: chatA, id: "proto-rev-1", fromMe: false },
+          message: {
+            protocolMessage: {
+              type: proto.Message.ProtocolMessage.Type.REVOKE,
+              key: { remoteJid: chatA, id: "r1", fromMe: false },
+            },
+          },
+        } as any,
+      ]);
+
+      const revoked = s.getMessageById(chatA, "r1");
+      expect(revoked?.text).toBe("[Message deleted]");
+      expect(revoked?.isDeleted).toBe(true);
+      expect(revoked?.mediaPath).toBeNull();
+      expect(s.searchMessages({ chatJid: chatA, query: "passwordxyz" })).toHaveLength(0);
+
+      // Verify applyWhatsAppMessageUpdates handles Baileys messages.update events
+      s.ingestRawMessages([
+        makeMsg({ id: "upd-edit", pushName: "Alice", text: "v1", tsSec: 1700001300 }),
+        makeMsg({ id: "upd-del", pushName: "Alice", text: "delete me", tsSec: 1700001305 }),
+      ]);
+      applyWhatsAppMessageUpdates(
+        [
+          {
+            key: { remoteJid: chatA, id: "upd-edit", fromMe: false },
+            update: {
+              message: { editedMessage: { message: { conversation: "v2 edited" } } },
+              messageTimestamp: 1700001350,
+            },
+          },
+          {
+            key: { remoteJid: chatA, id: "upd-del", fromMe: false },
+            update: {
+              message: null,
+              messageStubType: WAMessageStubType.REVOKE,
+            },
+          },
+        ],
+        s
+      );
+      expect(s.getMessageById(chatA, "upd-edit")?.text).toBe("v2 edited");
+      expect(s.getMessageById(chatA, "upd-edit")?.editedAtMs).toBe(1700001350 * 1000);
+      expect(s.getMessageById(chatA, "upd-del")?.isDeleted).toBe(true);
+    } finally {
+      s.close();
     }
   });
 });

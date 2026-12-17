@@ -139,4 +139,20 @@ describe("chat_history tool", () => {
     expect(out).toContain("...[file:".replace("...[file:", "... [file: /data/sessions/s1/media/invoice-1.pdf]"));
     expect(out).toContain("[file: /data/sessions/s1/media/invoice-1.pdf]");
   });
+
+  it("renders (edited) and [Message deleted] markers in history output", async () => {
+    seedMsg(chatA, "ed-1", "2026-12-03T11:00:00+07:00", "Alice", "Initial wording");
+    seedMsg(chatA, "del-1", "2026-12-03T11:05:00+07:00", "Bob", "Oops typo secret");
+    store.applyMessageEdit(chatA, "ed-1", "Updated wording", 1700001234000);
+    store.applyMessageRevoke(chatA, "del-1");
+
+    const res = await registeredTool.execute("tc-sync", {
+      action: "range",
+      order: "asc",
+    });
+    const out = res.content[0].text;
+    expect(out).toContain("Alice (+628111111): Updated wording (edited)");
+    expect(out).toContain("Bob (+628111111): [Message deleted]");
+    expect(out).not.toContain("Oops typo secret");
+  });
 });

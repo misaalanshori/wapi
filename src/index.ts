@@ -3,7 +3,7 @@ import path from "path";
 import fs from "fs/promises";
 import { fileURLToPath } from "url";
 import Database from "better-sqlite3";
-import { isJidGroup } from "@whiskeysockets/baileys";
+import { isJidGroup, WAMessageStubType } from "@whiskeysockets/baileys";
 import { loadConfig } from "./config.js";
 import { EchoTracker } from "./echo-tracker.js";
 import { WhatsAppLink } from "./whatsapp-link.js";
@@ -14,11 +14,45 @@ import { AgentSessionManager, type ImageContent } from "./agent-session-manager.
 import { SchedulerEngine } from "./scheduler-engine.js";
 import { MediaManager } from "./media-manager.js";
 import { isMessageAddressed } from "./addressing-gate.js";
-import { formatUserPromptWithAttribution, unwrapMessageContent, type ExtractedMessage } from "./message-extractor.js";
+import {
+  extractMessageText,
+  formatUserPromptWithAttribution,
+  unwrapMessageContent,
+  type ExtractedMessage,
+} from "./message-extractor.js";
 import { ChatHistoryBuffer } from "./chat-history-buffer.js";
-import { ChatHistoryStore } from "./chat-history-store.js";
+import { ChatHistoryStore, normalizeMessageTimestampMs } from "./chat-history-store.js";
 import { MessageDebouncer } from "./message-debouncer.js";
 import { HookEngine } from "./hook-engine.js";
+
+export function applyWhatsAppMessageUpdates(
+  updates: any[],
+  store: Pick<ChatHistoryStore, "applyMessageEdit" | "applyMessageRevoke">
+): void {
+  if (!Array.isArray(updates)) return;
+  for (const item of updates) {
+    const chatJid = item?.key?.remoteJid;
+    const msgId = item?.key?.id;
+    const update = item?.update;
+    if (!chatJid || !msgId || !update) continue;
+
+    if (update.messageStubType === WAMessageStubType.REVOKE || update.message === null) {
+      store.applyMessageRevoke(chatJid, msgId);
+      continue;
+    }
+
+    const editedInner = update.message?.editedMessage?.message;
+    if (editedInner) {
+      const editedText = extractMessageText({ message: editedInner } as any);
+      if (editedText) {
+        const editedAtMs = update.messageTimestamp
+          ? normalizeMessageTimestampMs(update.messageTimestamp)
+          : Date.now();
+        store.applyMessageEdit(chatJid, msgId, editedText, editedAtMs);
+      }
+    }
+  }
+}
 
 export interface GroupMetadataCacheEntry {
   count: number;
@@ -614,6 +648,9 @@ export async function main() {
     },
     onHistoryMessages: (messages) => {
       chatHistoryStore.ingestRawMessages(messages);
+    },
+    onMessageUpdates: (updates) => {
+      applyWhatsAppMessageUpdates(updates, chatHistoryStore);
     },
     onMessage: (msg, sock) => inboundHandler(msg, sock),
     qrHttpPort: config.qrHttpPort,

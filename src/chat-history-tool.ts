@@ -141,8 +141,9 @@ function formatMessageLine(msg: StoredChatMessage, tz: string, fullText = false)
     body = body.slice(0, MAX_LINE_TEXT_CHARS - 3) + "...";
   }
 
+  const editedPart = msg.editedAtMs && !msg.isDeleted ? " (edited)" : "";
   const mediaPart = msg.mediaPath ? ` [file: ${msg.mediaPath}]` : "";
-  return `- [${timeStr} | id:${msg.messageId}] ${author}${replyPart}: ${body}${mediaPart}`;
+  return `- [${timeStr} | id:${msg.messageId}] ${author}${replyPart}: ${body}${editedPart}${mediaPart}`;
 }
 
 function formatResultsResponse(

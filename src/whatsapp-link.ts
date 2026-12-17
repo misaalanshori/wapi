@@ -48,6 +48,7 @@ export interface WhatsAppLinkOptions {
   logger: Logger;
   onMessage: (msg: ExtractedMessage, sock: WASocket) => Promise<void> | void;
   onHistoryMessages?: (messages: proto.IWebMessageInfo[]) => Promise<void> | void;
+  onMessageUpdates?: (updates: any[]) => Promise<void> | void;
   onReady?: () => void;
   onGroupUpdate?: (chatJid: string) => void;
   qrHttpPort?: number;
@@ -119,6 +120,7 @@ export class WhatsAppLink {
   private readonly logger: Logger;
   private readonly onMessage: (msg: ExtractedMessage, sock: WASocket) => Promise<void> | void;
   private readonly onHistoryMessages?: (messages: proto.IWebMessageInfo[]) => Promise<void> | void;
+  private readonly onMessageUpdates?: (updates: any[]) => Promise<void> | void;
   private readonly onReady?: () => void;
   private readonly onGroupUpdate?: (chatJid: string) => void;
   private readonly qrHttpPort?: number;
@@ -145,6 +147,7 @@ export class WhatsAppLink {
     this.logger = options.logger;
     this.onMessage = options.onMessage;
     this.onHistoryMessages = options.onHistoryMessages;
+    this.onMessageUpdates = options.onMessageUpdates;
     this.onReady = options.onReady;
     this.onGroupUpdate = options.onGroupUpdate;
     this.qrHttpPort = options.qrHttpPort;
@@ -457,6 +460,17 @@ export class WhatsAppLink {
           await this.onHistoryMessages(data.messages);
         } catch (err) {
           this.logger.debug({ err }, "Failed to archive history sync messages");
+        }
+      }
+    });
+
+    sock.ev.on("messages.update", async (updates: any[]) => {
+      if (this.socket !== sock) return;
+      if (this.onMessageUpdates && Array.isArray(updates) && updates.length > 0) {
+        try {
+          await this.onMessageUpdates(updates);
+        } catch (err) {
+          this.logger.debug({ err }, "Failed to process message updates");
         }
       }
     });

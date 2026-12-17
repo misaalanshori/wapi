@@ -20,6 +20,7 @@ Queries are strictly isolated to the current `chatJid` — you can never read ot
 
 ## Guardrails & Workflow Tips
 - **Media Recall (`[file: ...]`):** Messages whose downloaded image, sticker, or document was saved to disk show `[file: /path/to/media/...]` at the end of the line. You can inspect that path with `read` / `bash` (e.g. `pdftotext`, image analysis) or re-send it to the chat using `send_file`.
+- **Edit & Delete Sync:** Edited messages display `(edited)` with updated text; revoked/deleted messages appear as `[Message deleted]` with their old text scrubbed.
 - **Check archive coverage first:** Every response header reports the local archive span (`oldest .. newest`, total count). If a query returns `0` matches and the requested period is older than `oldest`, call `action: "backfill"` instead of claiming no messages exist.
 - **Backfill is asynchronous:** After calling `backfill`, inform the user or run a quick follow-up `search`/`range` after sync; never sit in long `bash` sleep loops waiting for sync.
 - **Respect the 8000-char cap:** Outputs truncate at `8000` characters. Narrow `after`/`before`, `sender`, `query`, or `limit` if results are cut off.
