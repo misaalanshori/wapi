@@ -418,4 +418,64 @@ describe("WhatsAppLink message handling", () => {
     expect(reqId).toBe("hist-req-1");
     expect(mockSocket.fetchMessageHistory).toHaveBeenCalledWith(50, anchorKey, 1700000000000);
   });
+
+  it("marks non-extracted user media read when readAllMessages is true, skipping stories/fromMe/protocol", async () => {
+    const link = new WhatsAppLink({
+      authDir: "./test-auth",
+      echoTracker,
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+      readAllMessages: true,
+    });
+
+    link.attachSocketEvents(mockSocket);
+
+    const videoKey = { remoteJid: "chat-1@s.whatsapp.net", id: "vid-1", fromMe: false };
+    const locationKey = { remoteJid: "group-1@g.us", participant: "111@s.whatsapp.net", id: "loc-1", fromMe: false };
+    const storyKey = { remoteJid: "status@broadcast", id: "story-1", fromMe: false };
+    const selfVideoKey = { remoteJid: "chat-1@s.whatsapp.net", id: "self-vid", fromMe: true };
+    const protoKey = { remoteJid: "chat-1@s.whatsapp.net", id: "proto-1", fromMe: false };
+    const skdmKey = { remoteJid: "group-1@g.us", id: "skdm-1", fromMe: false };
+
+    events.emit("messages.upsert", {
+      type: "notify",
+      messages: [
+        { key: videoKey, message: { videoMessage: { mimetype: "video/mp4" } } },
+        { key: locationKey, message: { locationMessage: { degreesLatitude: 0, degreesLongitude: 0 } } },
+        { key: storyKey, message: { videoMessage: { mimetype: "video/mp4" } } },
+        { key: selfVideoKey, message: { videoMessage: { mimetype: "video/mp4" } } },
+        { key: protoKey, message: { protocolMessage: { type: 0 } } },
+        { key: skdmKey, message: { senderKeyDistributionMessage: { groupId: "group-1@g.us" } } },
+      ],
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mockSocket.readMessages).toHaveBeenCalledTimes(2);
+    expect(mockSocket.readMessages).toHaveBeenNthCalledWith(1, [videoKey]);
+    expect(mockSocket.readMessages).toHaveBeenNthCalledWith(2, [locationKey]);
+  });
+
+  it("does not mark non-extracted user media read when readAllMessages is false", async () => {
+    const link = new WhatsAppLink({
+      authDir: "./test-auth",
+      echoTracker,
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+    });
+
+    link.attachSocketEvents(mockSocket);
+
+    events.emit("messages.upsert", {
+      type: "notify",
+      messages: [
+        {
+          key: { remoteJid: "chat-1@s.whatsapp.net", id: "vid-ignored", fromMe: false },
+          message: { videoMessage: { mimetype: "video/mp4" } },
+        },
+      ],
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mockSocket.readMessages).not.toHaveBeenCalled();
+  });
 });

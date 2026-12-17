@@ -189,4 +189,29 @@ describe("loadConfig", () => {
     process.env.HOOK_PORT = "0";
     expect(loadConfig().hookPort).toBe(0);
   });
+
+  it("loads READ_ALL_MESSAGES read receipt toggle with false default and env overrides", () => {
+    process.env.SECRET_WORD = "secret";
+    process.env.PROVIDER = "mock";
+    process.env.PROVIDER_API_KEY = "key";
+    process.env.PROVIDER_MODEL_ID = "model";
+    delete process.env.READ_ALL_MESSAGES;
+    delete process.env.MARK_ALL_READ;
+
+    expect(loadConfig().readAllMessages).toBe(false);
+
+    for (const truthy of ["true", "1", "yes", "on"]) {
+      process.env.READ_ALL_MESSAGES = truthy;
+      expect(loadConfig().readAllMessages).toBe(true);
+    }
+
+    for (const falsy of ["false", "0", "off"]) {
+      process.env.READ_ALL_MESSAGES = falsy;
+      expect(loadConfig().readAllMessages).toBe(false);
+    }
+
+    delete process.env.READ_ALL_MESSAGES;
+    process.env.MARK_ALL_READ = "true";
+    expect(loadConfig().readAllMessages).toBe(true);
+  });
 });

@@ -49,6 +49,7 @@ export interface InboundMessageHandlerDeps {
   debounceEnabled?: boolean;
   debounceMs?: number;
   debouncer?: MessageDebouncer;
+  readAllMessages?: boolean;
 }
 
 /**
@@ -65,6 +66,7 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
     mediaManager,
     chatHistoryBuffer,
     groupMetadataCache,
+    readAllMessages = false,
   } = deps;
 
   const activeDebouncer =
@@ -90,6 +92,16 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
       : undefined);
 
   return async (msg: ExtractedMessage, sock: any): Promise<void> => {
+    const rawKey = msg.rawMessage?.key;
+    if (
+      readAllMessages &&
+      rawKey &&
+      !msg.fromMe &&
+      msg.chatJid !== "status@broadcast"
+    ) {
+      await waLink.markAsRead(rawKey);
+    }
+
     const isGroup = Boolean(isJidGroup(msg.chatJid));
     let participantCount = 2;
     let groupSubject: string | undefined;
@@ -181,7 +193,7 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
       return;
     }
 
-    const messageKey = msg.rawMessage?.key;
+    const messageKey = readAllMessages ? undefined : rawKey;
 
     if (decision.type === "reply") {
       if (messageKey) {
@@ -572,6 +584,7 @@ export async function main() {
     },
     onMessage: (msg, sock) => inboundHandler(msg, sock),
     qrHttpPort: config.qrHttpPort,
+    readAllMessages: config.readAllMessages,
   });
 
   inboundHandler = createInboundMessageHandler({
@@ -584,6 +597,7 @@ export async function main() {
     chatHistoryBuffer,
     groupMetadataCache,
     debouncer: messageDebouncer,
+    readAllMessages: config.readAllMessages,
   });
 
   const shutdown = async (signal: string) => {

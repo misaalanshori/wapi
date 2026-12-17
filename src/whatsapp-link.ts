@@ -24,6 +24,23 @@ import {
 const WA_VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_SENT_MESSAGE_CACHE = 500;
 const AMBIGUOUS_401_RETRY_MS = 5000;
+const NON_READABLE_MESSAGE_KEYS = new Set([
+  "protocolMessage",
+  "senderKeyDistributionMessage",
+  "messageContextInfo",
+]);
+
+function isUserReadableRawMessage(rawMsg: any): boolean {
+  const key = rawMsg?.key;
+  if (!key || key.fromMe || !key.remoteJid || !key.id || key.remoteJid === "status@broadcast") {
+    return false;
+  }
+  const msgObj = rawMsg.message;
+  if (!msgObj || typeof msgObj !== "object") {
+    return false;
+  }
+  return Object.keys(msgObj).some((k) => !NON_READABLE_MESSAGE_KEYS.has(k));
+}
 
 export interface WhatsAppLinkOptions {
   authDir: string;
@@ -35,6 +52,7 @@ export interface WhatsAppLinkOptions {
   onGroupUpdate?: (chatJid: string) => void;
   qrHttpPort?: number;
   logoutConfirmThreshold?: number;
+  readAllMessages?: boolean;
 }
 
 export function detectMimeType(filePath: string): string {
@@ -105,6 +123,7 @@ export class WhatsAppLink {
   private readonly onGroupUpdate?: (chatJid: string) => void;
   private readonly qrHttpPort?: number;
   private readonly logoutConfirmThreshold: number;
+  private readonly readAllMessages: boolean;
   private readonly msgRetryCounterCache = createMemoryCacheStore();
   private readonly knownParticipantsByChat = new Map<string, Set<string>>();
   private readonly sentMessageCache = new Map<string, proto.IMessage>();
@@ -130,6 +149,7 @@ export class WhatsAppLink {
     this.onGroupUpdate = options.onGroupUpdate;
     this.qrHttpPort = options.qrHttpPort;
     this.logoutConfirmThreshold = Math.max(1, options.logoutConfirmThreshold ?? 2);
+    this.readAllMessages = Boolean(options.readAllMessages);
 
     if (this.qrHttpPort) {
       this.startHttpServer(this.qrHttpPort);
@@ -418,6 +438,9 @@ export class WhatsAppLink {
 
           const info = extractMessageInfo(rawMsg);
           if (!info) {
+            if (this.readAllMessages && isUserReadableRawMessage(rawMsg)) {
+              await this.markAsRead(rawMsg.key);
+            }
             continue;
           }
 

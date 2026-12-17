@@ -255,4 +255,184 @@ describe("Read Receipt Handler Routing", () => {
       "Failed to download image. Please try sending it again."
     );
   });
+
+  describe("READ_ALL_MESSAGES toggle enabled", () => {
+    let handleAllRead: (msg: any, sock: any) => Promise<void>;
+
+    beforeEach(() => {
+      handleAllRead = createInboundMessageHandler({
+        logger: pino({ level: "silent" }),
+        registry,
+        gatekeeper,
+        agentManager,
+        waLink: mockWaLink,
+        mediaManager: mockMediaManager,
+        chatHistoryBuffer,
+        groupMetadataCache: new Map(),
+        readAllMessages: true,
+      });
+    });
+
+    it("marks uninitialized DMs and wrong-secret attempts as read without replying", async () => {
+      const dmJid = "stranger-2@s.whatsapp.net";
+      const k1 = { remoteJid: dmJid, id: "uninit-1", fromMe: false };
+      const k2 = { remoteJid: dmJid, id: "wrong-sec-2", fromMe: false };
+
+      await handleAllRead(
+        {
+          chatJid: dmJid,
+          senderJid: dmJid,
+          fromMe: false,
+          messageId: "uninit-1",
+          kind: "text",
+          text: "Anyone home?",
+          mentionedJids: [],
+          rawMessage: { key: k1 },
+        },
+        mockSock
+      );
+
+      await handleAllRead(
+        {
+          chatJid: dmJid,
+          senderJid: dmJid,
+          fromMe: false,
+          messageId: "wrong-sec-2",
+          kind: "text",
+          text: "/init-session wrong",
+          mentionedJids: [],
+          rawMessage: { key: k2 },
+        },
+        mockSock
+      );
+
+      expect(mockWaLink.markAsRead).toHaveBeenCalledTimes(2);
+      expect(mockWaLink.markAsRead).toHaveBeenNthCalledWith(1, k1);
+      expect(mockWaLink.markAsRead).toHaveBeenNthCalledWith(2, k2);
+      expect(mockWaLink.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("marks unaddressed group chatter as read while still buffering it cleanly", async () => {
+      const groupJid = "active-group-readall@g.us";
+      registry.createSession("sess-grp-ra", groupJid);
+      const chatterKey = {
+        remoteJid: groupJid,
+        participant: "1111111111@s.whatsapp.net",
+        id: "chatter-1",
+        fromMe: false,
+      };
+
+      await handleAllRead(
+        {
+          chatJid: groupJid,
+          senderJid: "1111111111@s.whatsapp.net",
+          senderName: "Alice",
+          fromMe: false,
+          messageId: "chatter-1",
+          kind: "text",
+          text: "Random chatter not mentioning bot",
+          mentionedJids: [],
+          rawMessage: { key: chatterKey },
+        },
+        mockSock
+      );
+
+      expect(mockWaLink.markAsRead).toHaveBeenCalledTimes(1);
+      expect(mockWaLink.markAsRead).toHaveBeenCalledWith(chatterKey);
+      expect(mockWaLink.sendMessage).not.toHaveBeenCalled();
+      expect(chatHistoryBuffer.flushFormattedContext(groupJid)).toContain(
+        "Random chatter not mentioning bot"
+      );
+    });
+
+    it("marks addressed messages, commands, and steers exactly once without double markAsRead", async () => {
+      const dmJid = "owner-ra@s.whatsapp.net";
+      const initKey = { remoteJid: dmJid, id: "ra-init", fromMe: false };
+
+      await handleAllRead(
+        {
+          chatJid: dmJid,
+          senderJid: dmJid,
+          fromMe: false,
+          messageId: "ra-init",
+          kind: "text",
+          text: `/init-session ${SECRET}`,
+          mentionedJids: [],
+          rawMessage: { key: initKey },
+        },
+        mockSock
+      );
+      expect(mockWaLink.markAsRead).toHaveBeenCalledTimes(1);
+      expect(mockWaLink.markAsRead).toHaveBeenCalledWith(initKey);
+
+      mockWaLink.markAsRead.mockClear();
+      const chatKey = { remoteJid: dmJid, id: "ra-chat", fromMe: false };
+      await handleAllRead(
+        {
+          chatJid: dmJid,
+          senderJid: dmJid,
+          fromMe: false,
+          messageId: "ra-chat",
+          kind: "text",
+          text: "Hello bot",
+          mentionedJids: [],
+          rawMessage: { key: chatKey },
+        },
+        mockSock
+      );
+      expect(mockWaLink.markAsRead).toHaveBeenCalledTimes(1);
+      expect(mockWaLink.markAsRead).toHaveBeenCalledWith(chatKey);
+
+      mockWaLink.markAsRead.mockClear();
+      mockAgentSession.isStreaming = true;
+      const steerKey = { remoteJid: dmJid, id: "ra-steer", fromMe: false };
+      await handleAllRead(
+        {
+          chatJid: dmJid,
+          senderJid: dmJid,
+          fromMe: false,
+          messageId: "ra-steer",
+          kind: "text",
+          text: "/steer wrap up",
+          mentionedJids: [],
+          rawMessage: { key: steerKey },
+        },
+        mockSock
+      );
+      expect(mockWaLink.markAsRead).toHaveBeenCalledTimes(1);
+      expect(mockWaLink.markAsRead).toHaveBeenCalledWith(steerKey);
+    });
+
+    it("never marks status@broadcast or fromMe messages as read", async () => {
+      await handleAllRead(
+        {
+          chatJid: "status@broadcast",
+          senderJid: "1111111111@s.whatsapp.net",
+          fromMe: false,
+          messageId: "story-1",
+          kind: "text",
+          text: "Status post",
+          mentionedJids: [],
+          rawMessage: { key: { remoteJid: "status@broadcast", id: "story-1", fromMe: false } },
+        },
+        mockSock
+      );
+
+      await handleAllRead(
+        {
+          chatJid: "owner@s.whatsapp.net",
+          senderJid: "owner@s.whatsapp.net",
+          fromMe: true,
+          messageId: "self-1",
+          kind: "text",
+          text: "My own note",
+          mentionedJids: [],
+          rawMessage: { key: { remoteJid: "owner@s.whatsapp.net", id: "self-1", fromMe: true } },
+        },
+        mockSock
+      );
+
+      expect(mockWaLink.markAsRead).not.toHaveBeenCalled();
+    });
+  });
 });

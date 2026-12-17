@@ -30,6 +30,7 @@ export interface AppConfig {
   maxHooksPerSession: number;
   minHookCooldownSeconds: number;
   defaultHookTtlSeconds: number;
+  readAllMessages: boolean;
   ollamaHost?: string;
   opendesignBaseUrl?: string;
   compaction: CompactionConfig;
@@ -109,6 +110,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const parsedDefaultTtl = rawDefaultTtl ? parseInt(rawDefaultTtl, 10) : 86400;
   const defaultHookTtlSeconds =
     Number.isNaN(parsedDefaultTtl) || parsedDefaultTtl <= 0 ? 86400 : parsedDefaultTtl;
+
+  const rawReadAll = (env.READ_ALL_MESSAGES ?? env.MARK_ALL_READ)?.trim().toLowerCase();
+  const readAllMessages =
+    rawReadAll !== undefined && ["true", "1", "yes", "on"].includes(rawReadAll);
   const rawOllamaHost = env.OLLAMA_HOST?.trim();
   const ollamaHost =
     env.OLLAMA_BASE_URL?.trim() ||
@@ -186,6 +191,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxHooksPerSession,
     minHookCooldownSeconds,
     defaultHookTtlSeconds,
+    readAllMessages,
     ollamaHost,
     opendesignBaseUrl,
     compaction,
