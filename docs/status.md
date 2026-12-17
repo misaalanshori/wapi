@@ -284,3 +284,10 @@
 - [x] Implemented `createSqliteAuthState` & `archiveAndResetAuthDir` (`src/sqlite-auth-state.ts`) replacing loose JSON writes with transactional SQLite (`journal_mode = WAL`, `synchronous = FULL`), `creds_backups` rolling snapshots & self-healing, and one-time lossless migration from legacy JSON files
 - [x] Added `isDefinitiveLogoutError` (`src/reconnect-policy.ts`) and 2-step ambiguous `401` confirmation + backup archiving before reset in `WhatsAppLink` (`src/whatsapp-link.ts`), plus cached WA Web version (6h TTL) and bounded `getMessage` outbound cache
 - [x] Unit & regression suites (`tests/sqlite-auth-state.test.ts`, `tests/regressions/auth-resilience.regression.test.ts`), updated **SM-1** in `docs/state-machines.md`, all gates green (61 files, 279 tests)
+
+---
+
+## Universal Read Receipts Toggle (`READ_ALL_MESSAGES`)
+- [x] Added `READ_ALL_MESSAGES` / `MARK_ALL_READ` toggle (`false` default) in `src/config.ts`, `docker-compose.yml`, `.env.example`, and enabled (`true`) in local `.env`
+- [x] Wired universal read receipts into `WhatsAppLink` (`src/whatsapp-link.ts`) for non-extracted user media and `createInboundMessageHandler` (`src/index.ts`) for all incoming chat messages without duplicate `markAsRead` calls or `status@broadcast`/`fromMe`/protocol frame noise
+- [x] Unit & routing tests (`tests/config.test.ts`, `tests/read-receipts.test.ts`, `tests/whatsapp-link.test.ts`), all gates green (61 files, 286 tests)

@@ -86,7 +86,7 @@ Most AI chat solutions rely on hosted, multi-tenant web interfaces, proprietary 
 - **Small Groups (<= 2 participants):** Treated like DMs; no mention required.
 - **Large Groups (> 2 participants):** Requires an explicit `@mention` or a swipe-to-reply to the bot.
 - **LID & Phone Dual-Resolution:** Automatically detects and resolves both phone numbers (`@s.whatsapp.net`) and privacy Linked IDs (`@lid`).
-- **Silent by Default:** Uninitialized chats drop messages completely. Wrong passphrases produce zero response, making the bot indistinguishable from an inactive account.
+- **Silent by Default (with Configurable Read Receipts):** Uninitialized chats and wrong passphrases produce zero replies. By default (`READ_ALL_MESSAGES=false`), read receipts are only emitted for commands and agent-read messages; setting `READ_ALL_MESSAGES=true` emits read receipts for every incoming chat message while preserving zero-reply silence.
 
 ### 3. Isolated Persistent SQLite Memory (`sqlite_storage`)
 Each chat session has a completely private, isolated SQLite database (`sessions/<uuid>/storage.sqlite`):
