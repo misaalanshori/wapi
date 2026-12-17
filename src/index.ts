@@ -783,6 +783,7 @@ export async function main() {
       fetchMessageHistory: (count, oldestMsgKey, oldestMsgTimestampMs) =>
         waLink.fetchMessageHistory(count, oldestMsgKey, oldestMsgTimestampMs),
     },
+    groupInfoFetcher: (jid) => waLink.getGroupInfo(jid),
   });
 
   const messageDebouncer =

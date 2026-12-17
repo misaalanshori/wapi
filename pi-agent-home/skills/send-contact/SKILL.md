@@ -1,6 +1,6 @@
 ---
 name: send-contact
-description: Send one or more native clickable WhatsApp contact cards / vCards (`send_contact` tool) with full name, phone number, and optional email or organization. Use when sharing someone's contact info so the user can tap once to message or save them. Do not use to look up group members' `@mention` tags (use `group_info` once available or `chat_history`).
+description: Send one or more native clickable WhatsApp contact cards / vCards (`send_contact` tool) with full name, phone number, and optional email or organization. Use when sharing someone's contact info so the user can tap once to message or save them. Do not use to look up group members' `@mention` tags (use `group_info` or `chat_history`).
 ---
 
 # Sending WhatsApp Contact Cards (vCards)

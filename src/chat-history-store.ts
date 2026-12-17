@@ -71,6 +71,14 @@ export interface PollResultsSummary {
   options: PollOptionTally[];
 }
 
+export interface ObservedParticipant {
+  senderJid: string;
+  senderName: string | null;
+  senderPhone: string | null;
+  senderLid: string | null;
+  lastSeenMs: number;
+}
+
 /**
  * Normalizes Baileys messageTimestamp (seconds number, Long-like, or ms) to epoch milliseconds.
  */
@@ -565,6 +573,30 @@ export class ChatHistoryStore {
          ORDER BY count DESC, emoji ASC`
       )
       .all(chatJid, messageId) as Array<{ emoji: string; count: number }>;
+  }
+
+  listObservedParticipants(chatJid: string): ObservedParticipant[] {
+    const rows = this.db
+      .prepare(
+        `SELECT sender_jid,
+                MAX(sender_name) AS sender_name,
+                MAX(sender_phone) AS sender_phone,
+                MAX(sender_lid) AS sender_lid,
+                MAX(timestamp_ms) AS last_seen_ms
+         FROM chat_messages
+         WHERE chat_jid = ? AND from_me = 0
+         GROUP BY sender_jid
+         ORDER BY last_seen_ms DESC`
+      )
+      .all(chatJid) as any[];
+
+    return rows.map((r) => ({
+      senderJid: r.sender_jid,
+      senderName: r.sender_name ?? null,
+      senderPhone: r.sender_phone ?? null,
+      senderLid: r.sender_lid ?? null,
+      lastSeenMs: Number(r.last_seen_ms || 0),
+    }));
   }
 
   recordPollMetadata(params: {

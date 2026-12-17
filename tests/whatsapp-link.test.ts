@@ -711,4 +711,38 @@ describe("WhatsAppLink message handling", () => {
     );
     expect(echoTracker.isSelfEcho(pttId)).toBe(true);
   });
+
+  it("fetches normalized group metadata and registers participants in getGroupInfo", async () => {
+    mockSocket.groupMetadata = vi.fn().mockResolvedValue({
+      id: "group-meta@g.us",
+      subject: "Product Team",
+      desc: "Roadmap discussions",
+      owner: "628111@s.whatsapp.net",
+      participants: [
+        { id: "628111@s.whatsapp.net", admin: "superadmin" },
+        { id: "999888@lid", phoneNumber: "628222@s.whatsapp.net", admin: "admin" },
+      ],
+    });
+
+    const link = new WhatsAppLink({
+      authDir: "./test-auth",
+      echoTracker,
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+    });
+    link.attachSocketEvents(mockSocket);
+
+    expect(await link.getGroupInfo("dm@s.whatsapp.net")).toBeNull();
+
+    const info = await link.getGroupInfo("group-meta@g.us");
+    expect(info).toEqual({
+      subject: "Product Team",
+      description: "Roadmap discussions",
+      owner: "628111@s.whatsapp.net",
+      participants: [
+        { id: "628111@s.whatsapp.net", phoneNumber: undefined, lid: undefined, admin: "superadmin" },
+        { id: "999888@lid", phoneNumber: "628222@s.whatsapp.net", lid: undefined, admin: "admin" },
+      ],
+    });
+  });
 });

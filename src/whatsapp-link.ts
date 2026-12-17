@@ -2,6 +2,7 @@ import makeWASocket, {
   makeCacheableSignalKeyStore,
   fetchLatestBaileysVersion,
   generateMessageIDV2,
+  isJidGroup,
   jidNormalizedUser,
   type proto,
   type WASocket,
@@ -86,6 +87,18 @@ export interface InboundReactionEvent {
   fromMe: boolean;
   emoji: string;
   rawKey: proto.IMessageKey;
+}
+
+export interface GroupInfoSnapshot {
+  subject?: string;
+  description?: string;
+  owner?: string;
+  participants: Array<{
+    id: string;
+    phoneNumber?: string;
+    lid?: string;
+    admin?: string | null;
+  }>;
 }
 
 export interface WhatsAppLinkOptions {
@@ -946,6 +959,40 @@ export class WhatsAppLink {
       await this.socket.sendPresenceUpdate(presence, chatJid);
     } catch (err) {
       this.logger.debug({ err, chatJid, presence }, "Failed to send presence update");
+    }
+  }
+
+  async getGroupInfo(chatJid: string): Promise<GroupInfoSnapshot | null> {
+    if (!this.socket || !isJidGroup(chatJid)) {
+      return null;
+    }
+    try {
+      const meta = await this.socket.groupMetadata(chatJid);
+      if (!meta) return null;
+
+      const participants = Array.isArray(meta.participants)
+        ? meta.participants.map((p: any) => {
+            if (p?.id) this.registerParticipant(chatJid, p.id);
+            if (p?.lid) this.registerParticipant(chatJid, p.lid);
+            if (p?.phoneNumber) this.registerParticipant(chatJid, p.phoneNumber);
+            return {
+              id: p.id,
+              phoneNumber: p.phoneNumber ?? undefined,
+              lid: p.lid ?? undefined,
+              admin: p.admin ?? null,
+            };
+          })
+        : [];
+
+      return {
+        subject: meta.subject ?? undefined,
+        description: meta.desc ?? undefined,
+        owner: meta.owner ?? undefined,
+        participants,
+      };
+    } catch (err) {
+      this.logger.debug({ err, chatJid }, "Failed to fetch live groupMetadata");
+      return null;
     }
   }
 
