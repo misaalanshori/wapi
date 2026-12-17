@@ -1,6 +1,9 @@
 services:
   wa-assistant:
-    build: .
+    build:
+      context: .
+      args:
+        ENABLE_ASR: ${ENABLE_ASR:-true}
     environment:
       SECRET_WORD: ${SECRET_WORD}
       PROVIDER: ${PROVIDER:-opencode-go}
@@ -35,6 +38,16 @@ services:
       OLLAMA_HOST: ${OLLAMA_BASE_URL:-${OLLAMA_URL:-${OLLAMA_HOST:-}}}
       OLLAMA_HOST_CLOUD: ${OLLAMA_HOST_CLOUD:-}
       OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
+      ASR_ENABLED: ${ASR_ENABLED:-${ENABLE_ASR:-true}}
+      ASR_MODEL_PATH: ${ASR_MODEL_PATH:-/opt/models/whisper-large-v3-turbo-ct2}
+      ASR_COMPUTE_TYPE: ${ASR_COMPUTE_TYPE:-int8}
+      ASR_CPU_THREADS: ${ASR_CPU_THREADS:-6}
+      ASR_DEFAULT_LANGUAGE: ${ASR_DEFAULT_LANGUAGE:-}
+      ASR_MAX_AUDIO_SECONDS: ${ASR_MAX_AUDIO_SECONDS:-600}
+      ASR_MAX_AUDIO_MB: ${ASR_MAX_AUDIO_MB:-25}
+      ASR_IDLE_UNLOAD_MINUTES: ${ASR_IDLE_UNLOAD_MINUTES:-10}
+      ASR_PORT: ${ASR_PORT:-18791}
+      ASR_GROUP_WAKE_WORDS: ${ASR_GROUP_WAKE_WORDS:-}
     volumes:
       - ./data:/data
     restart: unless-stopped

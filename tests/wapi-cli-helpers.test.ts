@@ -234,10 +234,17 @@ describe("embedded wapi-* CLI helpers and Dockerfile utilities", () => {
       expect(dockerfile).toContain(pyPkg);
     }
 
-    for (const bin of ["wapi-hook", "wapi-render", "wapi-tts", "wapi-transcript"]) {
+    for (const bin of ["wapi-hook", "wapi-render", "wapi-tts", "wapi-transcript", "wapi-asr"]) {
       expect(dockerfile).toContain(`scripts/${bin}`);
       expect(dockerfile).toContain(`/usr/local/bin/${bin}`);
     }
+
+    expect(dockerfile).toContain("ARG ENABLE_ASR=true");
+    expect(dockerfile).toContain("deepdml/faster-whisper-large-v3-turbo-ct2");
+    expect(dockerfile).toContain("4df90f75321148c3a29a9e2351b7ddf8f5b115a8");
+    expect(dockerfile).toContain("faster-whisper");
+    expect(dockerfile).toContain("scripts/wapi-asr-worker.py");
+    expect(dockerfile).toContain("/app/scripts/wapi-asr-worker.py");
 
     // Syntax check python scripts in-memory cleanly (avoids writing __pycache__)
     for (const script of [
