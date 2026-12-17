@@ -75,10 +75,11 @@ Most AI chat solutions rely on hosted, multi-tenant web interfaces, proprietary 
 
 ### 1. WhatsApp Multi-Device Link (Baileys)
 - Connects using `@whiskeysockets/baileys` as a secondary linked device.
-- **Signal Key Caching:** Signal identity keys are cached in memory (`makeCacheableSignalKeyStore`) to avoid filesystem bottlenecks during rapid end-to-end encryption/decryption.
+- **Atomic SQLite WAL Auth Storage (`auth.sqlite`):** Stores Signal credentials and keys in transactional SQLite (`journal_mode = WAL`, `synchronous = FULL`, `creds_backups` rolling snapshots) instead of thousands of truncating JSON writes. Automatically migrates legacy JSON auth directories cleanly without forcing QR re-pairing.
+- **Anti-Logout Hardening:** Ambiguous `401` stream errors trigger a 2-step confirmation retry before resetting credentials, and confirmed logouts archive `.sqlite` / `creds.json` backups under `baileys-auth/backups/` prior to resetting.
+- **Signal Key & Retry Caching:** Signal identity keys are cached in memory (`makeCacheableSignalKeyStore`) alongside a bounded outbound `getMessage` cache (500 messages) and `msgRetryCounterCache` to prevent decryption/retry failures across reconnects.
 - **Self-Echo Suppression:** Tracks all outbound message IDs in an `EchoTracker` to prevent the bot from replying to its own messages.
-- **Protocol Version Negotiation:** Queries and uses the latest WhatsApp Web client version dynamically on startup.
-- **Retry Protection:** Persistent `msgRetryCounterCache` prevents infinite decryption/retry loops with WhatsApp servers across reconnects.
+- **Cached Protocol Version Negotiation:** Resolves the WhatsApp Web client version dynamically on startup and caches it across reconnects (6h TTL).
 
 ### 2. Addressing Gate & Session Gatekeeper
 - **Direct Messages (1:1):** Always addressed; responds directly.
@@ -173,7 +174,7 @@ All state is persisted in `DATA_DIR` (`/data` by default), which mounts to `./da
 
 ```
 data/
-├── baileys-auth/               # Multi-device session keys, creds, and signal stores
+├── baileys-auth/               # SQLite WAL auth store (auth.sqlite, backups/, rolling snapshots)
 ├── registry.sqlite             # Maps WhatsApp chatJids to session UUIDs and statuses
 ├── pi-agent-home/              # Shared agent home (settings.json, bundled skills)
 │   └── settings.json           # Pi settings (compaction thresholds, tools)

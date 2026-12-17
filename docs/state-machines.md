@@ -24,17 +24,17 @@ This document catalogs every explicit and implicit state machine in WAPI, define
 ## SM-1: WhatsApp Transport & Reconnect Lifecycle
 
 ### State Carrier
-- `WhatsAppLink`: `socket`, `isStopping`, `reconnectTimeout`, `retryCount`, `currentQrText`, `startGeneration` (post-fix)
-- Disk: `DATA_DIR/baileys-auth/` (`creds.json`, Signal keys)
+- `WhatsAppLink`: `socket`, `authStateHandle`, `isStopping`, `reconnectTimeout`, `retryCount`, `consecutive401Count`, `currentQrText`, `startGeneration`, `cachedWaVersion`, `sentMessageCache`
+- Disk: `DATA_DIR/baileys-auth/auth.sqlite` (`journal_mode = WAL`, `synchronous = FULL`, `creds_backups`), `DATA_DIR/baileys-auth/backups/`
 
 ### States
-`Stopped`, `Starting` (`start()` awaiting `mkdir` / `useMultiFileAuthState` / `fetchLatestBaileysVersion`), `Connecting`, `ShowingQR`, `Open`, `BackoffWait`, `WipingAuth` (`401 loggedOut`).
+`Stopped`, `Starting` (`start()` awaiting cached/fetched WA version & `createSqliteAuthState`), `Connecting`, `ShowingQR`, `Open`, `BackoffWait`, `Confirming401` (ambiguous first `401`, credentials preserved), `ArchivingAuth` (definitive logout or `consecutive401Count >= 2`).
 
 ### Invariants
 1. **Single active socket:** At most one active `WASocket` emits handled lifecycle events (`this.socket === sock`).
-2. **Shutdown finality:** Once `stop()` is called, no in-flight `start()`, `close` event, or reconnect timer may attach a socket or schedule another reconnect until an explicit `start()`.
-3. **Liveness under transient failure:** While `!isStopping`, any disconnect or failed reconnect `start()` must transition to `BackoffWait` / `Connecting` — never wedged at `socket === null && reconnectTimeout === null && !isStopping`.
-4. **Auth wipe boundary:** `authDir` is wiped if and only if `statusCode === DisconnectReason.loggedOut` (`401`).
+2. **Shutdown finality:** Once `stop()` is called, no in-flight `start()`, `close` event, or reconnect timer may attach a socket or schedule another reconnect until an explicit `start()`, and `authStateHandle` is cleanly checkpointed and closed.
+3. **Liveness under transient failure:** While `!isStopping`, any disconnect or failed reconnect `start()` must transition to `BackoffWait` / `Confirming401` / `Connecting` — never wedged at `socket === null && reconnectTimeout === null && !isStopping`.
+4. **Auth preservation & confirmed logout boundary:** Ambiguous `401` errors retry once (`Confirming401`, 5s delay) with credentials preserved (`Open` resets `consecutive401Count = 0`). Credentials are archived to `backups/` and cleared if and only if logout is definitive (`device_removed` / `Intentional Logout`) or confirmed across consecutive `401` retries.
 
 ```mermaid
 stateDiagram-v2
@@ -46,13 +46,16 @@ stateDiagram-v2
     Connecting --> ShowingQR : "connection.update qr"
     ShowingQR --> ShowingQR : "new qr (~20s)"
     ShowingQR --> Open : "connection === open"
-    Connecting --> Open : "connection === open"
+    Connecting --> Open : "connection === open (snapshotCreds, consecutive401Count=0)"
     Open --> BackoffWait : "connection === close (not 401)"
     Connecting --> BackoffWait : "connection === close (not 401)"
     ShowingQR --> BackoffWait : "connection === close (not 401)"
-    Open --> WipingAuth : "connection === close (401 loggedOut)"
-    Connecting --> WipingAuth : "connection === close (401 loggedOut)"
-    WipingAuth --> Starting : "fs.rm(authDir) + scheduleReconnect(0)"
+    Open --> Confirming401 : "close (ambiguous 401, count < threshold)"
+    Connecting --> Confirming401 : "close (ambiguous 401, count < threshold)"
+    Open --> ArchivingAuth : "close (definitive 401 or count >= threshold)"
+    Connecting --> ArchivingAuth : "close (definitive 401 or count >= threshold)"
+    Confirming401 --> Starting : "5s retry timer fires (creds intact)"
+    ArchivingAuth --> Starting : "archiveAndResetAuthDir() + scheduleReconnect(0)"
     BackoffWait --> Starting : "timer fires / backoff <= 0"
     Open --> Stopped : "stop()"
     Connecting --> Stopped : "stop()"
@@ -63,14 +66,15 @@ stateDiagram-v2
 ### Transition Table
 | Current State | Event / Trigger | Guard | Next State | Side Effects |
 |---|---|---|---|---|
-| `Stopped` | `start()` | `isStopping = false` | `Starting` -> `Connecting` | Creates `authDir`, loads auth, creates & attaches `WASocket` |
-| `Starting` | `stop()` | `isStopping` becomes `true` | `Stopped` | Cancels pending socket creation on next checkpoint |
+| `Stopped` | `start()` | `isStopping = false` | `Starting` -> `Connecting` | Resolves cached/latest WA version, opens `auth.sqlite` (migrating legacy JSON if needed), creates & attaches `WASocket` |
+| `Starting` | `stop()` | `isStopping` becomes `true` | `Stopped` | Cancels pending socket creation and closes `authStateHandle` on next checkpoint |
 | `Connecting` | `connection.update (qr)` | `this.socket === sock` | `ShowingQR` | Renders QR ASCII, updates `currentQrText` |
-| `Connecting` / `ShowingQR` | `connection.update (open)` | `this.socket === sock` | `Open` | `retryCount = 0`, `currentQrText = null`, calls `onReady()` |
+| `Connecting` / `ShowingQR` | `connection.update (open)` | `this.socket === sock` | `Open` | `retryCount = 0`, `consecutive401Count = 0`, `currentQrText = null`, `snapshotCreds("connection_open")`, calls `onReady()` |
 | `Open` / `Connecting` / `ShowingQR` | `connection.update (close)` | `!isStopping && this.socket === sock && statusCode !== 401` | `BackoffWait` | `retryCount++`, `scheduleReconnect(decision.backoffMs)` |
-| `Open` / `Connecting` | `connection.update (close)` | `!isStopping && this.socket === sock && statusCode === 401` | `WipingAuth` -> `Starting` | Removes `authDir`, `retryCount = 0`, `scheduleReconnect(0)` |
-| `BackoffWait` | Reconnect timer fires | `!isStopping` | `Starting` | Calls `start()`; on rejection schedules retry via `scheduleReconnect` |
-| Any active state | `stop()` | — | `Stopped` | `isStopping = true`, clears `reconnectTimeout`, closes HTTP server & detaches `socket` |
+| `Open` / `Connecting` | `connection.update (close)` | `!isStopping && this.socket === sock && statusCode === 401 && !definitive && consecutive401Count < 2` | `Confirming401` -> `Starting` | Keeps auth intact, `retryCount++`, `scheduleReconnect(5000)` |
+| `Open` / `Connecting` | `connection.update (close)` | `!isStopping && this.socket === sock && statusCode === 401 && (definitive \|\| consecutive401Count >= 2)` | `ArchivingAuth` -> `Starting` | Calls `archiveAndResetAuthDir()`, `retryCount = 0`, `consecutive401Count = 0`, `scheduleReconnect(0)` |
+| `BackoffWait` / `Confirming401` | Reconnect timer fires | `!isStopping` | `Starting` | Calls `start()`; on rejection schedules retry via `scheduleReconnect` |
+| Any active state | `stop()` | — | `Stopped` | `isStopping = true`, clears `reconnectTimeout`, closes HTTP server, detaches `socket`, closes `authStateHandle` |
 
 ---
 

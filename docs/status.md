@@ -277,3 +277,10 @@
 - [x] Implemented Pi `hook` tool (`src/hook-tool.ts`), crash-safe `/usr/local/bin/wapi-hook` container CLI (`scripts/wapi-hook` + `Dockerfile`), and bundled skill (`pi-agent-home/skills/hooks/SKILL.md`)
 - [x] Wired `hookEngine` into `AgentSessionManager` (`tools`, preamble, `/session` summary, progress preview) and `src/index.ts` (`start`, `stop`, `catchUpSession`); documented **SM-10** in `docs/state-machines.md`
 - [x] Unit & regression suites (`tests/config.test.ts`, `tests/hooks-db.test.ts`, `tests/hook-engine.test.ts`, `tests/hook-tool.test.ts`, `tests/regressions/hooks.regression.test.ts`), all gates green (59 files, 269 tests)
+
+---
+
+## Atomic SQLite Auth Storage & Anti-Logout Hardening
+- [x] Implemented `createSqliteAuthState` & `archiveAndResetAuthDir` (`src/sqlite-auth-state.ts`) replacing loose JSON writes with transactional SQLite (`journal_mode = WAL`, `synchronous = FULL`), `creds_backups` rolling snapshots & self-healing, and one-time lossless migration from legacy JSON files
+- [x] Added `isDefinitiveLogoutError` (`src/reconnect-policy.ts`) and 2-step ambiguous `401` confirmation + backup archiving before reset in `WhatsAppLink` (`src/whatsapp-link.ts`), plus cached WA Web version (6h TTL) and bounded `getMessage` outbound cache
+- [x] Unit & regression suites (`tests/sqlite-auth-state.test.ts`, `tests/regressions/auth-resilience.regression.test.ts`), updated **SM-1** in `docs/state-machines.md`, all gates green (61 files, 279 tests)
