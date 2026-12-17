@@ -14,6 +14,8 @@ import { registerHookTool } from "./hook-tool.js";
 import { registerSendFileTool, type SendFileSender } from "./send-file-tool.js";
 import { registerSendMessageTool, type SendMessageSender } from "./send-message-tool.js";
 import { registerSendPollTool, type SendPollSender } from "./send-poll-tool.js";
+import { registerSendLocationTool, type SendLocationSender } from "./send-location-tool.js";
+import { registerSendContactTool, type SendContactSender } from "./send-contact-tool.js";
 import { registerReactTool, type ReactSender } from "./react-tool.js";
 import { registerChatHistoryTool, type ChatHistoryFetcher } from "./chat-history-tool.js";
 import { registerPollResultsTool } from "./poll-results-tool.js";
@@ -52,6 +54,8 @@ export type WaLinkTransport =
       sendMessage: (chatJid: string, text: string, options?: any) => Promise<any>;
       sendFile?: any;
       sendPoll?: (chatJid: string, payload: any) => Promise<any>;
+      sendLocation?: (chatJid: string, payload: any) => Promise<any>;
+      sendContact?: (chatJid: string, payload: any) => Promise<any>;
       sendReaction?: (chatJid: string, targetKey: any, emoji: string) => Promise<any>;
       editMessage?: (chatJid: string, targetKey: any, newText: string) => Promise<any>;
       markAsRead?: (keys: any) => Promise<void>;
@@ -119,6 +123,9 @@ export function buildDefaultPreamble(
     `To create a native WhatsApp poll (for group votes or scheduling options), use the 'send_poll' tool, and use 'poll_results' to inspect live vote tallies and voters.`
   );
   lines.push(
+    `To share a clickable map pin or contact card (vCard), use 'send_location' or 'send_contact'.`
+  );
+  lines.push(
     `To look up past messages in this WhatsApp chat by keyword, time range, or surrounding context, use the 'chat_history' tool.`
   );
   lines.push(
@@ -130,7 +137,14 @@ export function buildDefaultPreamble(
   return lines.join("\n");
 }
 
-export type OutboundToolSender = Partial<SendFileSender & SendMessageSender & SendPollSender & ReactSender>;
+export type OutboundToolSender = Partial<
+  SendFileSender &
+    SendMessageSender &
+    SendPollSender &
+    SendLocationSender &
+    SendContactSender &
+    ReactSender
+>;
 
 function extractAckTargetKey(messageKey: any): any | null {
   if (!messageKey) return null;
@@ -484,6 +498,34 @@ export class AgentSessionManager {
           },
           isSessionActive,
           resolveQuoted
+        ),
+        registerSendLocationTool(
+          chatJid,
+          {
+            sendLocation: async (jid, payload) => {
+              const activeSender = resolveSender();
+              if (!activeSender || typeof activeSender.sendLocation !== "function") {
+                throw new Error("WhatsApp location sender is not available");
+              }
+              return activeSender.sendLocation(jid, payload);
+            },
+          },
+          isSessionActive,
+          resolveQuoted
+        ),
+        registerSendContactTool(
+          chatJid,
+          {
+            sendContact: async (jid, payload) => {
+              const activeSender = resolveSender();
+              if (!activeSender || typeof activeSender.sendContact !== "function") {
+                throw new Error("WhatsApp contact sender is not available");
+              }
+              return activeSender.sendContact(jid, payload);
+            },
+          },
+          isSessionActive,
+          resolveQuoted
         )
       );
 
@@ -570,6 +612,8 @@ export class AgentSessionManager {
           "send_file",
           "send_message",
           "send_poll",
+          "send_location",
+          "send_contact",
           "react",
           ...(this.chatHistoryStore ? ["chat_history", "poll_results"] : []),
         ],
@@ -818,6 +862,12 @@ export class AgentSessionManager {
                 } else if (tc.name === "send_poll" && tc.arguments?.question) {
                   const q = String(tc.arguments.question).trim();
                   argPreview = `: "${q.slice(0, 35)}${q.length > 35 ? "..." : ""}"`;
+                } else if (tc.name === "send_location") {
+                  argPreview = tc.arguments?.name
+                    ? `: ${tc.arguments.name}`
+                    : `: (${tc.arguments?.latitude}, ${tc.arguments?.longitude})`;
+                } else if (tc.name === "send_contact" && tc.arguments?.fullName) {
+                  argPreview = `: ${tc.arguments.fullName}`;
                 } else if (tc.name === "poll_results") {
                   argPreview = tc.arguments?.pollMessageId ? `: ${tc.arguments.pollMessageId}` : ": recent";
                 }

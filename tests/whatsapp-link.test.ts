@@ -585,4 +585,51 @@ describe("WhatsAppLink message handling", () => {
     expect(capturedUpdates).toHaveLength(1);
     expect(capturedUpdates[0].key.id).toBe("orig-1");
   });
+
+  it("sends native location pins and contact cards via sendLocation and sendContact", async () => {
+    const link = new WhatsAppLink({
+      authDir: "./test-auth",
+      echoTracker,
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+    });
+    link.attachSocketEvents(mockSocket);
+
+    const locId = await link.sendLocation("chat-1@s.whatsapp.net", {
+      latitude: -6.2,
+      longitude: 106.8,
+      name: "Hub",
+      address: "Jakarta",
+    });
+    expect(mockSocket.sendMessage).toHaveBeenCalledWith(
+      "chat-1@s.whatsapp.net",
+      {
+        location: {
+          degreesLatitude: -6.2,
+          degreesLongitude: 106.8,
+          name: "Hub",
+          address: "Jakarta",
+          url: undefined,
+        },
+      },
+      { messageId: locId }
+    );
+    expect(echoTracker.isSelfEcho(locId)).toBe(true);
+
+    const contactId = await link.sendContact("chat-1@s.whatsapp.net", {
+      displayName: "Alice",
+      contacts: [{ displayName: "Alice", vcard: "BEGIN:VCARD\nFN:Alice\nEND:VCARD" }],
+    });
+    expect(mockSocket.sendMessage).toHaveBeenCalledWith(
+      "chat-1@s.whatsapp.net",
+      {
+        contacts: {
+          displayName: "Alice",
+          contacts: [{ displayName: "Alice", vcard: "BEGIN:VCARD\nFN:Alice\nEND:VCARD" }],
+        },
+      },
+      { messageId: contactId }
+    );
+    expect(echoTracker.isSelfEcho(contactId)).toBe(true);
+  });
 });

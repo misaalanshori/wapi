@@ -563,6 +563,8 @@ export async function main() {
       sendFile: (jid, payload) => waLink.sendFile(jid, payload),
       sendMessage: (jid, text, options) => waLink.sendMessage(jid, text, undefined, options),
       sendPoll: (jid, payload) => waLink.sendPoll(jid, payload),
+      sendLocation: (jid, payload) => waLink.sendLocation(jid, payload),
+      sendContact: (jid, payload) => waLink.sendContact(jid, payload),
       sendReaction: (jid, targetKey, emoji) => waLink.sendReaction(jid, targetKey, emoji),
     },
     chatHistoryStore,

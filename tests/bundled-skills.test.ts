@@ -20,7 +20,9 @@ describe("bundled WAPI agent skills", () => {
       "poll-results",
       "react",
       "schedule",
+      "send-contact",
       "send-file",
+      "send-location",
       "send-message",
       "send-poll",
       "sqlite-storage",
@@ -33,8 +35,10 @@ describe("bundled WAPI agent skills", () => {
       react: "react",
       schedule: "schedule",
       "chat-history": "chat_history",
-      "send-message": "send_message",
+      "send-contact": "send_contact",
       "send-file": "send_file",
+      "send-location": "send_location",
+      "send-message": "send_message",
       "send-poll": "send_poll",
     };
 

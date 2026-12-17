@@ -725,6 +725,80 @@ export class WhatsAppLink {
     return messageId;
   }
 
+  async sendLocation(
+    chatJid: string,
+    options: {
+      latitude: number;
+      longitude: number;
+      name?: string;
+      address?: string;
+      url?: string;
+      quoted?: proto.IWebMessageInfo;
+    }
+  ): Promise<string> {
+    if (!this.socket) {
+      throw new Error("Cannot send location: WhatsApp socket is not connected");
+    }
+
+    const messageId = generateMessageIDV2(this.socket.user?.id);
+    this.echoTracker.track(messageId);
+
+    const sendOpts: any = { messageId };
+    if (options.quoted) {
+      sendOpts.quoted = options.quoted;
+    }
+
+    await this.socket.sendMessage(
+      chatJid,
+      {
+        location: {
+          degreesLatitude: options.latitude,
+          degreesLongitude: options.longitude,
+          name: options.name,
+          address: options.address,
+          url: options.url,
+        },
+      },
+      sendOpts
+    );
+
+    return messageId;
+  }
+
+  async sendContact(
+    chatJid: string,
+    options: {
+      displayName: string;
+      contacts: Array<{ displayName: string; vcard: string }>;
+      quoted?: proto.IWebMessageInfo;
+    }
+  ): Promise<string> {
+    if (!this.socket) {
+      throw new Error("Cannot send contact: WhatsApp socket is not connected");
+    }
+
+    const messageId = generateMessageIDV2(this.socket.user?.id);
+    this.echoTracker.track(messageId);
+
+    const sendOpts: any = { messageId };
+    if (options.quoted) {
+      sendOpts.quoted = options.quoted;
+    }
+
+    await this.socket.sendMessage(
+      chatJid,
+      {
+        contacts: {
+          displayName: options.displayName,
+          contacts: options.contacts,
+        },
+      },
+      sendOpts
+    );
+
+    return messageId;
+  }
+
   async editMessage(
     chatJid: string,
     targetKey: { remoteJid: string; id: string; fromMe?: boolean },
