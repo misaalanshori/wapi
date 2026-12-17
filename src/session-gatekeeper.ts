@@ -26,6 +26,7 @@ export interface SessionGatekeeperOptions {
   onStop?: (sessionId: string, chatJid: string) => Promise<string> | string;
   onCompact?: (sessionId: string, chatJid: string, instructions?: string) => Promise<string> | string;
   onThink?: (sessionId: string, chatJid: string, level?: string) => Promise<string> | string;
+  audioTranscriptionEnabled?: boolean;
 }
 
 /**
@@ -49,7 +50,7 @@ export function formatHelpMessage(): string {
     "  - `/ollama info <model>` — Show model family, parameter size, context window, vision, and reasoning capabilities.",
     "",
     "*Tips*",
-    "• In groups with 3+ participants, `@mention` the bot or swipe-reply to one of its messages to run commands or chat (e.g. `@bot /help`).",
+    "• In groups with 3+ participants, `@mention` the bot, swipe-reply to one of its messages, or send a voice note as a swipe-reply to chat (e.g. `@bot /help`).",
     "",
     "*Reaction Shortcuts*",
     "• React ❌ or 🛑 on an active `⏳ Working...` progress bubble — Abort the running turn (same as `/stop`).",
@@ -73,6 +74,7 @@ export class SessionGatekeeper {
   private readonly onStop?: (sessionId: string, chatJid: string) => Promise<string> | string;
   private readonly onCompact?: (sessionId: string, chatJid: string, instructions?: string) => Promise<string> | string;
   private readonly onThink?: (sessionId: string, chatJid: string, level?: string) => Promise<string> | string;
+  private readonly audioTranscriptionEnabled: boolean;
 
   private readonly initRegex = /^\/init-session\s+(\S+)(?:\s+([0-9a-f-]{36}))?$/i;
   private readonly chatLocks = new Map<string, Promise<any>>();
@@ -88,6 +90,7 @@ export class SessionGatekeeper {
     this.onStop = options.onStop;
     this.onCompact = options.onCompact;
     this.onThink = options.onThink;
+    this.audioTranscriptionEnabled = options.audioTranscriptionEnabled ?? false;
   }
 
   async handleMessage(msg: {
@@ -204,12 +207,25 @@ export class SessionGatekeeper {
 
     // Chat is ACTIVE
     if (kind === "audio") {
+      if (!this.audioTranscriptionEnabled) {
+        return {
+          kind: "immediate",
+          decision: {
+            type: "reply",
+            text: "Sorry, I cannot understand audio or voice notes yet. Please send a text message or image.",
+            sessionId: activeSession.id,
+          },
+        };
+      }
       return {
         kind: "immediate",
         decision: {
-          type: "reply",
-          text: "Sorry, I cannot understand audio or voice notes yet. Please send a text message or image.",
+          type: "forward",
+          text: msg.text,
+          kind: "audio",
           sessionId: activeSession.id,
+          rawMessage: msg.rawMessage,
+          mediaInfo: msg.mediaInfo,
         },
       };
     }

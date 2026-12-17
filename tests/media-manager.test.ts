@@ -201,4 +201,39 @@ describe("MediaManager", () => {
     } as any);
     expect(savedNoFrames.frames).toEqual([]);
   });
+
+  it("downloads and saves audio messages, resolves extensions, and enforces maxAudioBytes", async () => {
+    const mockDownloadFn = vi.fn().mockResolvedValue(Buffer.from("OggS-fake-opus-audio"));
+    const customManager = new MediaManager({
+      dataDir: tmpDir,
+      maxAudioBytes: 500,
+      downloadFn: mockDownloadFn,
+    });
+
+    await expect(
+      customManager.downloadAndSaveAudio("uuid-aud", {
+        key: { id: "aud-big" },
+        message: { audioMessage: { mimetype: "audio/ogg; codecs=opus", fileLength: 1000 as any } },
+      } as any)
+    ).rejects.toThrow(/exceeds maximum allowed size/);
+    expect(mockDownloadFn).not.toHaveBeenCalled();
+
+    const saved = await customManager.downloadAndSaveAudio("uuid-aud", {
+      key: { id: "aud-ok" },
+      message: {
+        audioMessage: {
+          mimetype: "audio/ogg; codecs=opus",
+          seconds: 9,
+          ptt: true,
+          fileLength: 20 as any,
+        },
+      },
+    } as any);
+
+    expect(saved.fileName).toBe("aud-ok.ogg");
+    expect(saved.durationSeconds).toBe(9);
+    expect(saved.isPtt).toBe(true);
+    expect(saved.sizeBytes).toBe(20);
+    expect(await fs.readFile(saved.filePath)).toEqual(Buffer.from("OggS-fake-opus-audio"));
+  });
 });

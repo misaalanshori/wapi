@@ -13,7 +13,8 @@ import { SessionRegistry } from "./session-registry.js";
 import { SessionGatekeeper } from "./session-gatekeeper.js";
 import { AgentSessionManager, type ImageContent } from "./agent-session-manager.js";
 import { SchedulerEngine } from "./scheduler-engine.js";
-import { MediaManager } from "./media-manager.js";
+import { MediaManager, type SavedAudio } from "./media-manager.js";
+import { AsrEngine, type AsrTranscriptionResult } from "./asr-engine.js";
 import { isMessageAddressed } from "./addressing-gate.js";
 import {
   extractMessageText,
@@ -255,6 +256,9 @@ export function createInboundReactionHandler(deps: InboundReactionHandlerDeps) {
         } else if (stored.kind === "document") {
           const notice = `[Attached Document: "${fileName}" saved at "${stored.mediaPath}"]`;
           retryText = `${notice}\n${stored.text}`;
+        } else if (stored.kind === "audio") {
+          const notice = `[Attached Audio: "${fileName}" saved at "${stored.mediaPath}"]`;
+          retryText = `${notice}\n${stored.text}`;
         }
       }
 
@@ -327,14 +331,49 @@ export interface InboundMessageHandlerDeps {
     | "markAsRead"
   >;
   mediaManager: Pick<MediaManager, "downloadAndSaveImage" | "downloadAndSaveDocument"> &
-    Partial<Pick<MediaManager, "downloadAndProcessVideo">>;
+    Partial<Pick<MediaManager, "downloadAndProcessVideo" | "downloadAndSaveAudio">>;
   chatHistoryBuffer: ChatHistoryBuffer;
-  chatHistoryStore?: Pick<ChatHistoryStore, "attachMediaPath">;
+  chatHistoryStore?: Pick<ChatHistoryStore, "attachMediaPath"> &
+    Partial<Pick<ChatHistoryStore, "updateMessageText" | "getMessageById">>;
   groupMetadataCache: Map<string, GroupMetadataCacheEntry>;
   debounceEnabled?: boolean;
   debounceMs?: number;
   debouncer?: MessageDebouncer;
   readAllMessages?: boolean;
+  asrEngine?: Pick<AsrEngine, "isAvailable" | "transcribe" | "getMaxAudioSeconds">;
+  asrGroupWakeWords?: string[];
+}
+
+export function matchesWakeWord(transcriptText: string, wakeWords: string[]): boolean {
+  if (!transcriptText || wakeWords.length === 0) return false;
+  const norm = transcriptText
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!norm) return false;
+  const padded = ` ${norm} `;
+  return wakeWords.some((raw) => {
+    const w = raw
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return w.length > 0 && padded.includes(` ${w} `);
+  });
+}
+
+function formatAudioTranscriptNotice(
+  kindLabel: "Attached" | "Quoted",
+  saved: SavedAudio,
+  transcript: AsrTranscriptionResult
+): string {
+  const typeLabel = saved.isPtt ? "voice note" : "audio";
+  const rawDur = transcript.durationSeconds > 0 ? transcript.durationSeconds : saved.durationSeconds ?? 0;
+  const durPart = rawDur > 0 ? `${Math.round(rawDur)}s, ` : "";
+  const langPart = transcript.language ? `lang: ${transcript.language}, ` : "";
+  const spoken = transcript.text.trim() || "(no speech detected)";
+  return `[${kindLabel} Audio (${typeLabel}, ${durPart}${langPart}file: "${saved.fileName}" saved at "${saved.filePath}"): "${spoken}"]`;
 }
 
 /**
@@ -353,6 +392,8 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
     chatHistoryStore,
     groupMetadataCache,
     readAllMessages = false,
+    asrEngine,
+    asrGroupWakeWords = [],
   } = deps;
 
   const activeDebouncer =
@@ -437,7 +478,7 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
     }
 
     const isInitAttempt = /^(?:@\S+\s+)?\/init-session\b/i.test(msg.text.trim());
-    const addressed =
+    let addressed =
       isInitAttempt ||
       isMessageAddressed({
         chatJid: msg.chatJid,
@@ -451,6 +492,51 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
         text: msg.text,
       });
 
+    let preTranscribedAudio: { saved: SavedAudio; transcript: AsrTranscriptionResult } | undefined;
+    if (
+      !addressed &&
+      isGroup &&
+      msg.kind === "audio" &&
+      msg.rawMessage &&
+      asrEngine?.isAvailable() &&
+      asrGroupWakeWords.length > 0 &&
+      mediaManager.downloadAndSaveAudio
+    ) {
+      const activeGroupSession = registry.findActiveByChatJid(msg.chatJid);
+      if (activeGroupSession) {
+        try {
+          const maxAudioSec = asrEngine.getMaxAudioSeconds?.() ?? 600;
+          const saved = await mediaManager.downloadAndSaveAudio(
+            activeGroupSession.id,
+            msg.rawMessage,
+            sock
+          );
+          if (msg.messageId) {
+            chatHistoryStore?.attachMediaPath(msg.chatJid, msg.messageId, saved.filePath);
+          }
+          if (saved.durationSeconds === undefined || saved.durationSeconds <= maxAudioSec) {
+            const transcript = await asrEngine.transcribe({ audioPath: saved.filePath });
+            if (transcript.durationSeconds <= maxAudioSec) {
+              preTranscribedAudio = { saved, transcript };
+              const spoken = transcript.text.trim();
+              if (msg.messageId) {
+                chatHistoryStore?.updateMessageText?.(
+                  msg.chatJid,
+                  msg.messageId,
+                  spoken ? `[Voice note: ${spoken}]` : "[Voice note: no speech detected]"
+                );
+              }
+              if (spoken && matchesWakeWord(spoken, asrGroupWakeWords)) {
+                addressed = true;
+              }
+            }
+          }
+        } catch (err) {
+          logger.debug({ err, chatJid: msg.chatJid }, "Could not pre-transcribe group voice note for wake words");
+        }
+      }
+    }
+
     if (!addressed) {
       const ambientText =
         msg.text.trim() ||
@@ -459,7 +545,9 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
           : msg.kind === "video"
           ? "[Video]"
           : msg.kind === "audio"
-          ? "[Voice note / Audio]"
+          ? preTranscribedAudio?.transcript.text.trim()
+            ? `[Voice note: "${preTranscribedAudio.transcript.text.trim()}"]`
+            : "[Voice note / Audio]"
           : "");
       if (isGroup && registry.findActiveByChatJid(msg.chatJid) && ambientText) {
         let replyTo: { author?: string; text?: string } | undefined;
@@ -562,6 +650,106 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
       try {
         let images: ImageContent[] | undefined;
         let promptText = decision.text;
+
+        if (decision.kind === "audio" && decision.rawMessage) {
+          if (!mediaManager.downloadAndSaveAudio || !asrEngine || !asrEngine.isAvailable()) {
+            slot?.abort();
+            if (!readAllMessages && messageKey) {
+              await waLink.markAsRead(messageKey);
+            }
+            await waLink.sendMessage(
+              msg.chatJid,
+              "Offline audio transcription is currently unavailable in this environment."
+            );
+            return;
+          }
+
+          try {
+            const maxAudioSec = asrEngine.getMaxAudioSeconds?.() ?? 600;
+            const saved =
+              preTranscribedAudio?.saved ??
+              (await mediaManager.downloadAndSaveAudio(decision.sessionId, decision.rawMessage, sock));
+
+            if (msg.messageId && !preTranscribedAudio) {
+              chatHistoryStore?.attachMediaPath(msg.chatJid, msg.messageId, saved.filePath);
+            }
+
+            if (saved.durationSeconds !== undefined && saved.durationSeconds > maxAudioSec) {
+              slot?.abort();
+              if (!readAllMessages && messageKey) {
+                await waLink.markAsRead(messageKey);
+              }
+              await waLink.sendMessage(
+                msg.chatJid,
+                `Sorry, that audio clip is too long to transcribe (${Math.round(saved.durationSeconds)}s > ${maxAudioSec}s max).`
+              );
+              return;
+            }
+
+            const transcript =
+              preTranscribedAudio?.transcript ??
+              (await asrEngine.transcribe({ audioPath: saved.filePath }));
+
+            if (transcript.durationSeconds > maxAudioSec) {
+              slot?.abort();
+              if (!readAllMessages && messageKey) {
+                await waLink.markAsRead(messageKey);
+              }
+              await waLink.sendMessage(
+                msg.chatJid,
+                `Sorry, that audio clip is too long to transcribe (${Math.round(transcript.durationSeconds)}s > ${maxAudioSec}s max).`
+              );
+              return;
+            }
+
+            const spoken = transcript.text.trim();
+            if (!spoken) {
+              if (msg.messageId && !preTranscribedAudio) {
+                chatHistoryStore?.updateMessageText?.(
+                  msg.chatJid,
+                  msg.messageId,
+                  "[Voice note: no speech detected]"
+                );
+              }
+              slot?.abort();
+              if (!readAllMessages && messageKey) {
+                await waLink.markAsRead(messageKey);
+              }
+              await waLink.sendMessage(
+                msg.chatJid,
+                "I received your voice note, but didn't detect any speech in it."
+              );
+              return;
+            }
+
+            if (msg.messageId && !preTranscribedAudio) {
+              chatHistoryStore?.updateMessageText?.(
+                msg.chatJid,
+                msg.messageId,
+                `[Voice note: ${spoken}]`
+              );
+            }
+
+            const audioNotice = formatAudioTranscriptNotice("Attached", saved, transcript);
+            promptText = promptText ? `${audioNotice}\n${promptText}` : audioNotice;
+          } catch (mediaErr: any) {
+            slot?.abort();
+            logger.error({ err: mediaErr, sessionId: decision.sessionId }, "Failed to process audio message");
+            if (!readAllMessages && messageKey) {
+              await waLink.markAsRead(messageKey);
+            }
+            const tooLarge = /exceeds maximum allowed size|exceeds max size/i.test(
+              String(mediaErr?.message || "")
+            );
+            await waLink.sendMessage(
+              msg.chatJid,
+              tooLarge
+                ? "Sorry, that audio file is too large to process."
+                : "Failed to transcribe audio. Please try sending it again or send a text message."
+            );
+            return;
+          }
+        }
 
         if (decision.kind === "image" && decision.rawMessage) {
           try {
@@ -731,6 +919,57 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
             promptText = `${quotedDocNotice}\n${promptText}`;
           } catch (mediaErr) {
             logger.debug({ err: mediaErr, sessionId: decision.sessionId }, "Could not download quoted document");
+          }
+        }
+
+        // If current message quotes an audio/voice note, reuse cached transcript or transcribe offline
+        if (
+          quotedUnwrapped?.audioMessage &&
+          msg.quoted?.rawMessage &&
+          mediaManager.downloadAndSaveAudio &&
+          asrEngine?.isAvailable()
+        ) {
+          try {
+            const quotedId = msg.quoted.stanzaId;
+            const cached = quotedId
+              ? chatHistoryStore?.getMessageById?.(msg.chatJid, quotedId)
+              : undefined;
+            if (
+              cached?.text?.startsWith("[Voice note: ") &&
+              cached.text !== "[Voice note: no speech detected]" &&
+              cached.mediaPath
+            ) {
+              const spoken = cached.text.slice("[Voice note: ".length, -1);
+              const quotedNotice = `[Quoted Audio (saved at "${cached.mediaPath}"): "${spoken}"]`;
+              promptText = promptText ? `${quotedNotice}\n${promptText}` : quotedNotice;
+            } else {
+              const maxAudioSec = asrEngine.getMaxAudioSeconds?.() ?? 600;
+              const saved = await mediaManager.downloadAndSaveAudio(
+                decision.sessionId,
+                msg.quoted.rawMessage,
+                sock
+              );
+              if (quotedId) {
+                chatHistoryStore?.attachMediaPath(msg.chatJid, quotedId, saved.filePath);
+              }
+              if (saved.durationSeconds === undefined || saved.durationSeconds <= maxAudioSec) {
+                const transcript = await asrEngine.transcribe({ audioPath: saved.filePath });
+                if (transcript.durationSeconds <= maxAudioSec) {
+                  const spoken = transcript.text.trim();
+                  if (quotedId) {
+                    chatHistoryStore?.updateMessageText?.(
+                      msg.chatJid,
+                      quotedId,
+                      spoken ? `[Voice note: ${spoken}]` : "[Voice note: no speech detected]"
+                    );
+                  }
+                  const quotedNotice = formatAudioTranscriptNotice("Quoted", saved, transcript);
+                  promptText = promptText ? `${quotedNotice}\n${promptText}` : quotedNotice;
+                }
+              }
+            }
+          } catch (mediaErr) {
+            logger.debug({ err: mediaErr, sessionId: decision.sessionId }, "Could not transcribe quoted audio");
           }
         }
 
@@ -933,6 +1172,19 @@ export async function main() {
         })
       : undefined;
 
+  // Initialize Offline ASR Engine (shared Whisper worker + loopback HTTP daemon)
+  const asrEngine = new AsrEngine({
+    enabled: config.asr.enabled,
+    modelPath: config.asr.modelPath,
+    computeType: config.asr.computeType,
+    cpuThreads: config.asr.cpuThreads,
+    defaultLanguage: config.asr.defaultLanguage,
+    maxAudioSeconds: config.asr.maxAudioSeconds,
+    maxAudioBytes: config.asr.maxAudioBytes,
+    idleUnloadMinutes: config.asr.idleUnloadMinutes,
+    port: config.asr.port,
+  });
+
   // Initialize Session Gatekeeper
   const gatekeeper = new SessionGatekeeper({
     secretWord: config.secretWord,
@@ -966,11 +1218,15 @@ export async function main() {
     onThink: async (sessionId, chatJid, level) => {
       return agentManager.setSessionThinkingLevel(sessionId, chatJid, level);
     },
+    audioTranscriptionEnabled: asrEngine.isAvailable(),
   });
 
   const echoTracker = new EchoTracker();
   const authDir = path.join(config.dataDir, "baileys-auth");
-  const mediaManager = new MediaManager({ dataDir: config.dataDir });
+  const mediaManager = new MediaManager({
+    dataDir: config.dataDir,
+    maxAudioBytes: config.asr.maxAudioBytes,
+  });
   const chatHistoryBuffer = new ChatHistoryBuffer(15);
 
   // Group metadata cache (5 min TTL)
@@ -1025,6 +1281,8 @@ export async function main() {
     groupMetadataCache,
     debouncer: messageDebouncer,
     readAllMessages: config.readAllMessages,
+    asrEngine,
+    asrGroupWakeWords: config.asr.groupWakeWords,
   });
 
   reactionHandler = createInboundReactionHandler({
@@ -1041,6 +1299,7 @@ export async function main() {
     logger.info({ signal }, "Shutting down gracefully...");
     scheduler.stop();
     await hookEngine.stop();
+    await asrEngine.stop();
     messageDebouncer?.cancelAll();
     await waLink.stop();
     await agentManager.disposeAll();
@@ -1055,6 +1314,15 @@ export async function main() {
   await scheduler.start();
   await hookEngine.start();
   logger.info({ url: hookEngine.getBaseUrl() }, "Programmatic hook server listening on loopback");
+  await asrEngine.start();
+  if (asrEngine.isAvailable()) {
+    logger.info(
+      { port: asrEngine.getPort(), modelPath: config.asr.modelPath },
+      "Offline ASR engine ready"
+    );
+  } else {
+    logger.info("Offline ASR engine disabled or model weights unavailable");
+  }
   await waLink.start();
 }
 

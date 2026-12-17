@@ -541,6 +541,22 @@ export class ChatHistoryStore {
     return info.changes > 0;
   }
 
+  /**
+   * Updates the stored text of a non-deleted message (for example, filling in an offline
+   * audio transcript so FTS5 search and retry shortcuts index the spoken words).
+   */
+  updateMessageText(chatJid: string, messageId: string, text: string): boolean {
+    if (!chatJid || !messageId) return false;
+    const info = this.db
+      .prepare(
+        `UPDATE chat_messages
+         SET text = ?
+         WHERE chat_jid = ? AND message_id = ? AND is_deleted = 0`
+      )
+      .run(text, chatJid, messageId);
+    return info.changes > 0;
+  }
+
   applyMessageEdit(
     chatJid: string,
     messageId: string,

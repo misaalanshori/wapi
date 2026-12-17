@@ -36,11 +36,21 @@ export interface SavedDocumentResult {
   sizeBytes: number;
 }
 
+export interface SavedAudio {
+  filePath: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  durationSeconds?: number;
+  isPtt?: boolean;
+}
+
 export interface MediaManagerOptions {
   dataDir: string;
   maxMediaPerSession?: number;
   maxBytes?: number;
   maxVideoBytes?: number;
+  maxAudioBytes?: number;
   downloadFn?: (rawMessage: proto.IWebMessageInfo) => Promise<Buffer>;
   extractVideoFramesFn?: (videoPath: string, outDir: string, maxFrames: number) => Promise<string[]>;
 }
@@ -102,6 +112,7 @@ export class MediaManager {
   private readonly maxMediaPerSession: number;
   private readonly maxBytes: number;
   private readonly maxVideoBytes: number;
+  private readonly maxAudioBytes: number;
   private readonly downloadFn?: (rawMessage: proto.IWebMessageInfo) => Promise<Buffer>;
   private readonly extractVideoFramesFn: (
     videoPath: string,
@@ -113,7 +124,8 @@ export class MediaManager {
     this.dataDir = options.dataDir;
     this.maxMediaPerSession = options.maxMediaPerSession ?? 50;
     this.maxBytes = options.maxBytes ?? 10 * 1024 * 1024; // 10MB default
-    this.maxVideoBytes = options.maxVideoBytes ?? 15 * 1024 * 1024; // 15MB default
+    this.maxVideoBytes = options.maxVideoBytes ?? 15 * 1024 * 1024;
+    this.maxAudioBytes = options.maxAudioBytes ?? 25 * 1024 * 1024; // 15MB default
     this.downloadFn = options.downloadFn;
     this.extractVideoFramesFn = options.extractVideoFramesFn ?? extractVideoFramesWithFfmpeg;
   }
@@ -137,11 +149,34 @@ export class MediaManager {
       case "audio/ogg":
       case "audio/ogg; codecs=opus":
         return ".ogg";
+      case "audio/opus":
+        return ".opus";
       case "audio/mp4":
       case "audio/m4a":
+      case "audio/x-m4a":
         return ".m4a";
-      default:
+      case "audio/mpeg":
+      case "audio/mp3":
+        return ".mp3";
+      case "audio/wav":
+      case "audio/x-wav":
+      case "audio/wave":
+        return ".wav";
+      case "audio/webm":
+        return ".webm";
+      case "audio/flac":
+        return ".flac";
+      case "audio/aac":
+        return ".aac";
+      case "audio/amr":
+        return ".amr";
+      default: {
+        const base = mimeType.split(";")[0]?.trim().toLowerCase();
+        if (base === "audio/ogg") return ".ogg";
+        if (base === "audio/webm") return ".webm";
+        if (base === "audio/mp4") return ".m4a";
         return ".bin";
+      }
     }
   }
 
@@ -251,6 +286,68 @@ export class MediaManager {
       fileName: safeBaseName,
       mimeType,
       sizeBytes: buffer.length,
+    };
+  }
+
+  async downloadAndSaveAudio(
+    sessionId: string,
+    rawMessage: proto.IWebMessageInfo,
+    sock?: any
+  ): Promise<SavedAudio> {
+    const content = unwrapMessageContent(rawMessage.message);
+    const audioMsg = content?.audioMessage;
+    if (!audioMsg) {
+      throw new Error("No audioMessage found in raw message");
+    }
+
+    const declaredLength =
+      typeof audioMsg.fileLength === "number"
+        ? audioMsg.fileLength
+        : typeof audioMsg.fileLength === "string"
+        ? Number.parseInt(audioMsg.fileLength, 10)
+        : typeof (audioMsg.fileLength as any)?.toNumber === "function"
+        ? (audioMsg.fileLength as any).toNumber()
+        : undefined;
+
+    if (declaredLength !== undefined && Number.isFinite(declaredLength) && declaredLength > this.maxAudioBytes) {
+      throw new Error(
+        `Audio size (${declaredLength} bytes) exceeds maximum allowed size (${this.maxAudioBytes} bytes)`
+      );
+    }
+
+    const buffer = this.downloadFn
+      ? await this.downloadFn(rawMessage)
+      : await downloadMediaMessage(
+          rawMessage as any,
+          "buffer",
+          {},
+          sock ? { logger: undefined as any, reuploadRequest: sock.updateMediaMessage } : undefined
+        );
+
+    if (buffer.length > this.maxAudioBytes) {
+      throw new Error(
+        `Audio size (${buffer.length} bytes) exceeds maximum allowed size (${this.maxAudioBytes} bytes)`
+      );
+    }
+
+    const mimeType = audioMsg.mimetype || "audio/ogg";
+    const ext = this.mimeToExtension(mimeType);
+    const messageId = rawMessage.key?.id || `audio-${Date.now()}`;
+    const safeMsgId = messageId.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const fileName = `${safeMsgId}${ext}`;
+    const mediaDir = path.join(this.dataDir, "sessions", sessionId, "media");
+    await fs.mkdir(mediaDir, { recursive: true });
+    const filePath = path.join(mediaDir, fileName);
+    await fs.writeFile(filePath, buffer);
+    await this.pruneMedia(sessionId);
+
+    return {
+      filePath,
+      fileName,
+      mimeType,
+      sizeBytes: buffer.length,
+      durationSeconds: typeof audioMsg.seconds === "number" ? audioMsg.seconds : undefined,
+      isPtt: Boolean(audioMsg.ptt),
     };
   }
 
