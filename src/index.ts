@@ -129,7 +129,8 @@ export function createInboundReactionHandler(deps: InboundReactionHandlerDeps) {
       event.chatJid,
       event.targetMessageId,
       event.reactorJid,
-      event.emoji
+      event.emoji,
+      event.timestampMs
     );
 
     if (!event.emoji) {

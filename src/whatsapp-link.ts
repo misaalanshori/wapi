@@ -42,6 +42,7 @@ export async function transcodeToOpusVoiceNote(inputPath: string): Promise<Buffe
 import { EchoTracker } from "./echo-tracker.js";
 import { extractMessageInfo, type ExtractedMessage } from "./message-extractor.js";
 import { getDisconnectAction, DisconnectAction, isDefinitiveLogoutError } from "./reconnect-policy.js";
+import { normalizeMessageTimestampMs } from "./chat-history-store.js";
 import {
   createSqliteAuthState,
   archiveAndResetAuthDir,
@@ -87,6 +88,7 @@ export interface InboundReactionEvent {
   fromMe: boolean;
   emoji: string;
   rawKey: proto.IMessageKey;
+  timestampMs?: number;
 }
 
 export interface GroupInfoSnapshot {
@@ -563,6 +565,10 @@ export class WhatsAppLink {
             targetKey?.participant ||
             chatJid;
 
+          const rawTs = item?.reaction?.senderTimestampMs;
+          const timestampMs =
+            rawTs !== undefined && rawTs !== null ? normalizeMessageTimestampMs(rawTs) : undefined;
+
           await this.onReaction({
             chatJid,
             targetMessageId,
@@ -571,6 +577,7 @@ export class WhatsAppLink {
             fromMe,
             emoji: String(item?.reaction?.text ?? "").trim(),
             rawKey: targetKey,
+            timestampMs,
           });
         } catch (err) {
           this.logger.debug({ err, item }, "Failed to process inbound reaction");

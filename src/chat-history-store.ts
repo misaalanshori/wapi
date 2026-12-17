@@ -161,10 +161,13 @@ export class ChatHistoryStore {
     this.initSchema();
 
     this.attachMediaStmt = this.db.prepare(
-      `UPDATE chat_messages SET media_path = ? WHERE chat_jid = ? AND message_id = ?`
+      `UPDATE chat_messages SET media_path = ? WHERE chat_jid = ? AND message_id = ? AND is_deleted = 0`
     );
     this.editMessageStmt = this.db.prepare(
-      `UPDATE chat_messages SET text = ?, edited_at_ms = ? WHERE chat_jid = ? AND message_id = ? AND is_deleted = 0`
+      `UPDATE chat_messages
+       SET text = ?, edited_at_ms = ?
+       WHERE chat_jid = ? AND message_id = ? AND is_deleted = 0
+         AND (edited_at_ms IS NULL OR edited_at_ms <= ?)`
     );
     this.revokeMessageStmt = this.db.prepare(
       `UPDATE chat_messages SET text = '[Message deleted]', quoted_text = NULL, media_path = NULL, is_deleted = 1 WHERE chat_jid = ? AND message_id = ?`
@@ -179,7 +182,10 @@ export class ChatHistoryStore {
       ON CONFLICT(chat_jid, message_id) DO UPDATE SET
         sender_name = COALESCE(excluded.sender_name, chat_messages.sender_name),
         text = CASE
-          WHEN length(excluded.text) > length(chat_messages.text) THEN excluded.text
+          WHEN chat_messages.is_deleted = 0
+           AND chat_messages.edited_at_ms IS NULL
+           AND length(excluded.text) > length(chat_messages.text)
+          THEN excluded.text
           ELSE chat_messages.text
         END
     `);
@@ -286,51 +292,25 @@ export class ChatHistoryStore {
 
     let ingested = 0;
     const runTx = this.db.transaction((items: proto.IWebMessageInfo[]) => {
+      const deferredMutations: proto.IWebMessageInfo[] = [];
+
       for (const raw of items) {
         const rawProto =
           raw.message?.protocolMessage ?? raw.message?.editedMessage?.message?.protocolMessage;
         const chatJid = raw.key?.remoteJid;
         if (rawProto && chatJid && rawProto.key?.id) {
-          if (rawProto.type === proto.Message.ProtocolMessage.Type.REVOKE) {
-            this.revokeMessageStmt.run(chatJid, rawProto.key.id);
-            continue;
-          }
-          if (rawProto.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT && rawProto.editedMessage) {
-            const editedText = extractMessageText({ message: rawProto.editedMessage } as any);
-            if (editedText) {
-              const editedAtMs = rawProto.timestampMs
-                ? normalizeMessageTimestampMs(rawProto.timestampMs)
-                : normalizeMessageTimestampMs((raw as any).messageTimestamp);
-              this.editMessageStmt.run(editedText, editedAtMs, chatJid, rawProto.key.id);
-            }
+          if (
+            rawProto.type === proto.Message.ProtocolMessage.Type.REVOKE ||
+            (rawProto.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT && rawProto.editedMessage)
+          ) {
+            deferredMutations.push(raw);
             continue;
           }
         }
 
         const unwrapped = unwrapMessageContent(raw.message);
-        if (unwrapped?.pollUpdateMessage) {
-          this.processPollUpdateMessage(raw, meJids);
-          continue;
-        }
-        if (unwrapped?.reactionMessage?.key?.id) {
-          const rxKey = unwrapped.reactionMessage.key;
-          const targetId = rxKey.id!;
-          const rxChatJid = raw.key?.remoteJid || rxKey.remoteJid;
-          const reactorRaw =
-            (raw.key?.fromMe && meJids[0] ? meJids[0] : raw.key?.participant || raw.key?.remoteJid) ||
-            rxChatJid;
-          if (rxChatJid && reactorRaw) {
-            const tsMs = unwrapped.reactionMessage.senderTimestampMs
-              ? Number(unwrapped.reactionMessage.senderTimestampMs)
-              : normalizeMessageTimestampMs((raw as any).messageTimestamp);
-            this.recordReaction(
-              rxChatJid,
-              targetId,
-              reactorRaw,
-              unwrapped.reactionMessage.text ?? "",
-              tsMs
-            );
-          }
+        if (unwrapped?.pollUpdateMessage || unwrapped?.reactionMessage?.key?.id) {
+          deferredMutations.push(raw);
           continue;
         }
 
@@ -404,6 +384,54 @@ export class ChatHistoryStore {
             encKey,
             createdAtMs: timestampMs,
           });
+        }
+      }
+
+      for (const raw of deferredMutations) {
+        const rawProto =
+          raw.message?.protocolMessage ?? raw.message?.editedMessage?.message?.protocolMessage;
+        const chatJid = raw.key?.remoteJid;
+        if (rawProto && chatJid && rawProto.key?.id) {
+          if (rawProto.type === proto.Message.ProtocolMessage.Type.REVOKE) {
+            this.revokeMessageStmt.run(chatJid, rawProto.key.id);
+            continue;
+          }
+          if (rawProto.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT && rawProto.editedMessage) {
+            const editedText = extractMessageText({ message: rawProto.editedMessage } as any);
+            if (editedText) {
+              const editedAtMs = rawProto.timestampMs
+                ? normalizeMessageTimestampMs(rawProto.timestampMs)
+                : normalizeMessageTimestampMs((raw as any).messageTimestamp);
+              this.editMessageStmt.run(editedText, editedAtMs, chatJid, rawProto.key.id, editedAtMs);
+            }
+            continue;
+          }
+        }
+
+        const unwrapped = unwrapMessageContent(raw.message);
+        if (unwrapped?.pollUpdateMessage) {
+          this.processPollUpdateMessage(raw, meJids);
+          continue;
+        }
+        if (unwrapped?.reactionMessage?.key?.id) {
+          const rxKey = unwrapped.reactionMessage.key;
+          const targetId = rxKey.id!;
+          const rxChatJid = raw.key?.remoteJid || rxKey.remoteJid;
+          const reactorRaw =
+            (raw.key?.fromMe && meJids[0] ? meJids[0] : raw.key?.participant || raw.key?.remoteJid) ||
+            rxChatJid;
+          if (rxChatJid && reactorRaw) {
+            const tsMs = unwrapped.reactionMessage.senderTimestampMs
+              ? normalizeMessageTimestampMs(unwrapped.reactionMessage.senderTimestampMs)
+              : normalizeMessageTimestampMs((raw as any).messageTimestamp);
+            this.recordReaction(
+              rxChatJid,
+              targetId,
+              reactorRaw,
+              unwrapped.reactionMessage.text ?? "",
+              tsMs
+            );
+          }
         }
       }
     });
@@ -520,7 +548,7 @@ export class ChatHistoryStore {
     editedAtMs: number = Date.now()
   ): boolean {
     if (!chatJid || !messageId || !newText || !newText.trim()) return false;
-    const info = this.editMessageStmt.run(newText, editedAtMs, chatJid, messageId);
+    const info = this.editMessageStmt.run(newText, editedAtMs, chatJid, messageId, editedAtMs);
     return info.changes > 0;
   }
 
@@ -540,14 +568,6 @@ export class ChatHistoryStore {
     if (!chatJid || !messageId || !reactorJid) return;
     const normalizedReactor = jidNormalizedUser(reactorJid);
     const trimmedEmoji = emoji.trim();
-    if (!trimmedEmoji) {
-      this.db
-        .prepare(
-          `DELETE FROM message_reactions WHERE chat_jid = ? AND message_id = ? AND reactor_jid = ?`
-        )
-        .run(chatJid, messageId, normalizedReactor);
-      return;
-    }
 
     this.db
       .prepare(
@@ -555,10 +575,8 @@ export class ChatHistoryStore {
          VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(chat_jid, message_id, reactor_jid) DO UPDATE SET
            emoji = excluded.emoji,
-           updated_at_ms = CASE
-             WHEN excluded.updated_at_ms >= message_reactions.updated_at_ms THEN excluded.updated_at_ms
-             ELSE message_reactions.updated_at_ms
-           END`
+           updated_at_ms = excluded.updated_at_ms
+         WHERE excluded.updated_at_ms >= message_reactions.updated_at_ms`
       )
       .run(chatJid, messageId, normalizedReactor, trimmedEmoji, updatedAtMs);
   }
@@ -568,7 +586,7 @@ export class ChatHistoryStore {
       .prepare(
         `SELECT emoji, COUNT(*) AS count
          FROM message_reactions
-         WHERE chat_jid = ? AND message_id = ?
+         WHERE chat_jid = ? AND message_id = ? AND emoji != ''
          GROUP BY emoji
          ORDER BY count DESC, emoji ASC`
       )
@@ -647,14 +665,6 @@ export class ChatHistoryStore {
   }): void {
     const normalizedVoter = jidNormalizedUser(params.voterJid);
     const updatedAtMs = params.updatedAtMs ?? Date.now();
-    if (params.selectedOptions.length === 0) {
-      this.db
-        .prepare(
-          `DELETE FROM poll_votes WHERE chat_jid = ? AND poll_message_id = ? AND voter_jid = ?`
-        )
-        .run(params.chatJid, params.pollMessageId, normalizedVoter);
-      return;
-    }
 
     this.db
       .prepare(
@@ -665,10 +675,8 @@ export class ChatHistoryStore {
         ON CONFLICT(chat_jid, poll_message_id, voter_jid) DO UPDATE SET
           voter_name = COALESCE(excluded.voter_name, poll_votes.voter_name),
           selected_options_json = excluded.selected_options_json,
-          updated_at_ms = CASE
-            WHEN excluded.updated_at_ms >= poll_votes.updated_at_ms THEN excluded.updated_at_ms
-            ELSE poll_votes.updated_at_ms
-          END`
+          updated_at_ms = excluded.updated_at_ms
+        WHERE excluded.updated_at_ms >= poll_votes.updated_at_ms`
       )
       .run(
         params.chatJid,
