@@ -106,19 +106,24 @@ export function hasVisionCapability(
   return false;
 }
 
-export function createOllamaModelConfig(name: string, isCloud: boolean = false, details?: any): any {
-  let contextWindow = getContextLengthFromName(name);
-  let isVision = hasVisionCapability(name, details?.capabilities, details?.model_info);
-  let isReasoning = hasReasoningCapability(name, details?.capabilities);
-
-  if (details?.model_info) {
-    for (const [k, v] of Object.entries(details.model_info)) {
+export function resolveModelContextLength(
+  name: string,
+  modelInfo?: Record<string, unknown>
+): number {
+  if (modelInfo) {
+    for (const [k, v] of Object.entries(modelInfo)) {
       if (k.endsWith(".context_length") && typeof v === "number" && v > 0) {
-        contextWindow = v;
-        break;
+        return v;
       }
     }
   }
+  return getContextLengthFromName(name);
+}
+
+export function createOllamaModelConfig(name: string, isCloud: boolean = false, details?: any): any {
+  const contextWindow = resolveModelContextLength(name, details?.model_info);
+  const isVision = hasVisionCapability(name, details?.capabilities, details?.model_info);
+  const isReasoning = hasReasoningCapability(name, details?.capabilities);
 
   const cloudEmoji = isCloud ? "☁️ " : "";
   const visionEmoji = isVision ? "👁️ " : "";
@@ -329,7 +334,7 @@ export async function executeOllamaCli(
       return `Could not fetch details for model: \`${modelName}\``;
     }
 
-    const ctx = getContextLengthFromName(modelName);
+    const ctx = resolveModelContextLength(modelName, details.model_info);
     const reasoning = hasReasoningCapability(modelName, details.capabilities);
     const vision = hasVisionCapability(modelName, details.capabilities, details.model_info);
     const family = details.details?.family || "Unknown";

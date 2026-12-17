@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import http from "node:http";
 import {
   OLLAMA_PROVIDER_ID,
   OLLAMA_CLOUD_PROVIDER_ID,
@@ -6,11 +7,13 @@ import {
   DEFAULT_CLOUD_URL,
   normalizeOllamaUrl,
   getContextLengthFromName,
+  resolveModelContextLength,
   hasReasoningCapability,
   hasVisionCapability,
   createOllamaProviderConfig,
   createOllamaCloudProviderConfig,
   createOllamaExtension,
+  executeOllamaCli,
 } from "../src/providers/ollama.js";
 import { initModelRuntime } from "../src/model-runtime.js";
 import os from "os";
@@ -126,6 +129,42 @@ describe("Ollama Provider & Extension", () => {
       expect(fallbackModel.contextWindow).toBe(262144);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers actual details.model_info context_length in resolveModelContextLength and /ollama info", async () => {
+    expect(resolveModelContextLength("llama3.2:latest", { "llama.context_length": 65536 })).toBe(65536);
+    expect(resolveModelContextLength("llama3.2:latest")).toBe(128000);
+
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/api/tags") {
+        res.end(JSON.stringify({ models: [{ name: "custom-quant:4b" }] }));
+        return;
+      }
+      if (req.url === "/api/show") {
+        res.end(
+          JSON.stringify({
+            capabilities: ["completion", "thinking"],
+            details: { family: "llama", parameter_size: "4B" },
+            model_info: { "llama.context_length": 65536 },
+          })
+        );
+        return;
+      }
+      res.end("{}");
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as any;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const output = await executeOllamaCli("info custom-quant:4b", { baseUrl });
+      expect(output).toContain(`Context Window: ${(65536).toLocaleString()} tokens`);
+      expect(output).toContain("Reasoning: ✅ Yes");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });
