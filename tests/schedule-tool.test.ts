@@ -12,7 +12,7 @@ describe("registerScheduleTool", () => {
       listSchedules: vi.fn().mockResolvedValue([
         { id: "sched-123", label: "Briefing", kind: "recurring", cronExpr: "0 8 * * *", nextFireAt: "2026-01-01T08:00:00.000Z" },
       ]),
-      cancelSchedule: vi.fn().mockResolvedValue(undefined),
+      cancelSchedule: vi.fn().mockResolvedValue(true),
     };
 
     mockPi = {
@@ -60,5 +60,14 @@ describe("registerScheduleTool", () => {
     });
     expect(cancelRes.isError).toBeFalsy();
     expect(mockEngine.cancelSchedule).toHaveBeenCalledWith("session-abc", "sched-123");
+
+    // cancel nonexistent / already inactive -> isError
+    mockEngine.cancelSchedule.mockResolvedValueOnce(false);
+    const missingRes = await registeredTool.execute("call-4", {
+      action: "cancel",
+      id: "does-not-exist",
+    });
+    expect(missingRes.isError).toBe(true);
+    expect(missingRes.content[0].text).toContain("not found or is already inactive");
   });
 });

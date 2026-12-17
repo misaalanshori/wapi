@@ -105,7 +105,18 @@ export function registerScheduleTool(sessionId: string, engine: SchedulerEngine)
                   content: [{ type: "text", text: "Missing required 'id' parameter for cancel" }],
                 };
               }
-              await engine.cancelSchedule(sessionId, params.id);
+              const canceled = await engine.cancelSchedule(sessionId, params.id);
+              if (canceled === false) {
+                return {
+                  isError: true,
+                  content: [
+                    {
+                      type: "text",
+                      text: `Schedule ${params.id} was not found or is already inactive.`,
+                    },
+                  ],
+                };
+              }
               return {
                 content: [{ type: "text", text: `Schedule ${params.id} canceled.` }],
               };

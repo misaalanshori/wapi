@@ -93,8 +93,11 @@ export class SchedulesDatabase {
     return rows.map((r) => this.mapRow(r));
   }
 
-  cancelSchedule(id: string): void {
-    this.db.prepare(`UPDATE schedules SET enabled = 0 WHERE id = ?`).run(id);
+  cancelSchedule(id: string): boolean {
+    const info = this.db
+      .prepare(`UPDATE schedules SET enabled = 0 WHERE id = ? AND enabled = 1`)
+      .run(id);
+    return info.changes === 1;
   }
 
   markFired(id: string, firedAt: string, nextFireAt: string | null): void {

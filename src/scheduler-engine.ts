@@ -221,14 +221,15 @@ export class SchedulerEngine {
     }
   }
 
-  async cancelSchedule(sessionId: string, scheduleId: string): Promise<void> {
+  async cancelSchedule(sessionId: string, scheduleId: string): Promise<boolean> {
     const db = this.getSessionDb(sessionId);
     try {
-      db.cancelSchedule(scheduleId);
+      const canceled = db.cancelSchedule(scheduleId);
       this.heap = this.heap.filter(
         (item) => !(item.sessionId === sessionId && item.scheduleId === scheduleId)
       );
       this.armTimer();
+      return canceled;
     } finally {
       db.close();
     }

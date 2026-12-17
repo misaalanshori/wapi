@@ -145,4 +145,20 @@ describe("SchedulerEngine", () => {
     expect(dispatched[0].prompt).toContain("catch-up");
     expect(dispatched[0].prompt).toContain("Check oven");
   });
+
+  it("returns true on first cancelSchedule and false when schedule ID is missing or already canceled", async () => {
+    const sessionId = "session-cancel";
+    registry.createSession(sessionId, "chat-cancel@s.whatsapp.net");
+    await fs.mkdir(path.join(tmpDir, "sessions", sessionId), { recursive: true });
+
+    const created = await engine.createSchedule(sessionId, {
+      kind: "once",
+      prompt: "Cancel me",
+      runInSeconds: 600,
+    });
+
+    expect(await engine.cancelSchedule(sessionId, created.id)).toBe(true);
+    expect(await engine.cancelSchedule(sessionId, created.id)).toBe(false);
+    expect(await engine.cancelSchedule(sessionId, "nonexistent-id")).toBe(false);
+  });
 });
