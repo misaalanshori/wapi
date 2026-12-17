@@ -13,6 +13,7 @@ import { registerScheduleTool } from "./schedule-tool.js";
 import { registerHookTool } from "./hook-tool.js";
 import { registerSendFileTool, type SendFileSender } from "./send-file-tool.js";
 import { registerSendMessageTool, type SendMessageSender } from "./send-message-tool.js";
+import { registerSendPollTool, type SendPollSender } from "./send-poll-tool.js";
 import { registerReactTool, type ReactSender } from "./react-tool.js";
 import { registerChatHistoryTool, type ChatHistoryFetcher } from "./chat-history-tool.js";
 import type { ChatHistoryStore } from "./chat-history-store.js";
@@ -49,6 +50,7 @@ export type WaLinkTransport =
       sendPresenceUpdate: (chatJid: string, presence: any) => Promise<any>;
       sendMessage: (chatJid: string, text: string, options?: any) => Promise<any>;
       sendFile?: any;
+      sendPoll?: (chatJid: string, payload: any) => Promise<any>;
       sendReaction?: (chatJid: string, targetKey: any, emoji: string) => Promise<any>;
       editMessage?: (chatJid: string, targetKey: any, newText: string) => Promise<any>;
       markAsRead?: (keys: any) => Promise<void>;
@@ -113,6 +115,9 @@ export function buildDefaultPreamble(
     `To react with an emoji on a specific WhatsApp message without adding chat clutter (using its msg:<id> or chat_history ID), use the 'react' tool.`
   );
   lines.push(
+    `To create a native WhatsApp poll (for group votes or scheduling options), use the 'send_poll' tool.`
+  );
+  lines.push(
     `To look up past messages in this WhatsApp chat by keyword, time range, or surrounding context, use the 'chat_history' tool.`
   );
   lines.push(
@@ -124,7 +129,7 @@ export function buildDefaultPreamble(
   return lines.join("\n");
 }
 
-export type OutboundToolSender = Partial<SendFileSender & SendMessageSender & ReactSender>;
+export type OutboundToolSender = Partial<SendFileSender & SendMessageSender & SendPollSender & ReactSender>;
 
 function extractAckTargetKey(messageKey: any): any | null {
   if (!messageKey) return null;
@@ -464,6 +469,20 @@ export class AgentSessionManager {
           },
           resolveMsgKey,
           isSessionActive
+        ),
+        registerSendPollTool(
+          chatJid,
+          {
+            sendPoll: async (jid, payload) => {
+              const activeSender = resolveSender();
+              if (!activeSender || typeof activeSender.sendPoll !== "function") {
+                throw new Error("WhatsApp poll sender is not available");
+              }
+              return activeSender.sendPoll(jid, payload);
+            },
+          },
+          isSessionActive,
+          resolveQuoted
         )
       );
 
@@ -548,6 +567,7 @@ export class AgentSessionManager {
           ...(this.hookEngine ? ["hook"] : []),
           "send_file",
           "send_message",
+          "send_poll",
           "react",
           ...(this.chatHistoryStore ? ["chat_history"] : []),
         ],
@@ -793,6 +813,9 @@ export class AgentSessionManager {
                   argPreview = `: "${msgPreview.slice(0, 40)}${msgPreview.length > 40 ? "..." : ""}"`;
                 } else if (tc.name === "react" && tc.arguments?.emoji !== undefined) {
                   argPreview = tc.arguments.emoji ? `: ${tc.arguments.emoji}` : ": clear";
+                } else if (tc.name === "send_poll" && tc.arguments?.question) {
+                  const q = String(tc.arguments.question).trim();
+                  argPreview = `: "${q.slice(0, 35)}${q.length > 35 ? "..." : ""}"`;
                 }
                 progressSteps.push(`• 🛠 \`${tc.name}\`${argPreview}`);
               }

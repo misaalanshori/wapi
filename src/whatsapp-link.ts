@@ -647,6 +647,42 @@ export class WhatsAppLink {
     return messageId;
   }
 
+  async sendPoll(
+    chatJid: string,
+    options: {
+      question: string;
+      values: string[];
+      selectableCount?: number;
+      quoted?: proto.IWebMessageInfo;
+    }
+  ): Promise<string> {
+    if (!this.socket) {
+      throw new Error("Cannot send poll: WhatsApp socket is not connected");
+    }
+
+    const messageId = generateMessageIDV2(this.socket.user?.id);
+    this.echoTracker.track(messageId);
+
+    const sendOpts: any = { messageId };
+    if (options.quoted) {
+      sendOpts.quoted = options.quoted;
+    }
+
+    await this.socket.sendMessage(
+      chatJid,
+      {
+        poll: {
+          name: options.question,
+          values: options.values,
+          selectableCount: options.selectableCount ?? 1,
+        },
+      },
+      sendOpts
+    );
+
+    return messageId;
+  }
+
   async editMessage(
     chatJid: string,
     targetKey: { remoteJid: string; id: string; fromMe?: boolean },

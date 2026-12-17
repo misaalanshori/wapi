@@ -1,6 +1,13 @@
 import type { proto } from "@whiskeysockets/baileys";
 
-export type MessageKind = "text" | "image" | "audio" | "document";
+export type MessageKind =
+  | "text"
+  | "image"
+  | "audio"
+  | "document"
+  | "location"
+  | "contact"
+  | "poll";
 
 export interface QuotedMessageInfo {
   stanzaId?: string;
@@ -43,9 +50,113 @@ export function unwrapMessageContent(m: proto.IMessage | null | undefined): prot
   return m;
 }
 
+export function parseVcardSummary(vcard?: string | null, fallbackName?: string | null): string {
+  const raw = typeof vcard === "string" ? vcard : "";
+  const lines = raw.split(/\r?\n/);
+  let fn = "";
+  const phones: string[] = [];
+  const emails: string[] = [];
+  let org = "";
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const colonIdx = line.indexOf(":");
+    if (colonIdx === -1) continue;
+    const left = line.slice(0, colonIdx);
+    const val = line.slice(colonIdx + 1).trim();
+    const key = left.split(";")[0].toUpperCase();
+
+    if (key === "FN" && val && !fn) {
+      fn = val;
+    } else if (key === "TEL") {
+      if (val && !phones.includes(val)) {
+        phones.push(val);
+      } else {
+        const waidMatch = left.match(/waid=([^;:]+)/i);
+        if (waidMatch?.[1]) {
+          const waPhone = `+${waidMatch[1].replace(/^\+/, "")}`;
+          if (!phones.includes(waPhone)) phones.push(waPhone);
+        }
+      }
+    } else if (key === "EMAIL" && val && !emails.includes(val)) {
+      emails.push(val);
+    } else if (key === "ORG" && val && !org) {
+      org = val.replace(/;+$/, "").replace(/;/g, ", ").trim();
+    }
+  }
+
+  const name = fn || fallbackName?.trim() || "Unknown Contact";
+  const details = [...phones, ...emails, ...(org ? [org] : [])];
+  return details.length > 0 ? `${name} (${details.join(", ")})` : name;
+}
+
+function formatLocationText(loc: any, isLive: boolean): string | undefined {
+  if (!loc) return undefined;
+  const lat = Number(loc.degreesLatitude);
+  const lng = Number(loc.degreesLongitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return undefined;
+
+  const label = [loc.name?.trim(), loc.address?.trim()].filter(Boolean).join(" — ");
+  const note = (loc.comment ?? loc.caption)?.trim();
+  const url = loc.url?.trim();
+  const tag = isLive ? "Location (Live)" : "Location";
+
+  const parts = [label ? `${label} (${lat}, ${lng})` : `${lat}, ${lng}`];
+  if (note) parts.push(`"${note}"`);
+  if (url) parts.push(url);
+  return `[${tag}: ${parts.join(" | ")}]`;
+}
+
+function formatContactsText(m: proto.IMessage): string | undefined {
+  if (m.contactMessage) {
+    return `[Contact: ${parseVcardSummary(m.contactMessage.vcard, m.contactMessage.displayName)}]`;
+  }
+  if (m.contactsArrayMessage) {
+    const items = m.contactsArrayMessage.contacts ?? [];
+    if (items.length === 0) {
+      const dn = m.contactsArrayMessage.displayName?.trim() || "Contacts";
+      return `[Contacts: ${dn}]`;
+    }
+    const summaries = items.map((c) => parseVcardSummary(c.vcard, c.displayName));
+    return `[Contacts (${items.length}): ${summaries.join("; ")}]`;
+  }
+  return undefined;
+}
+
+function getPollCreationContent(m: proto.IMessage): proto.Message.IPollCreationMessage | null | undefined {
+  return (
+    m.pollCreationMessage ??
+    m.pollCreationMessageV2 ??
+    m.pollCreationMessageV3 ??
+    m.pollCreationMessageV5
+  );
+}
+
+function formatPollText(poll: proto.Message.IPollCreationMessage | null | undefined): string | undefined {
+  if (!poll) return undefined;
+  const question = poll.name?.trim();
+  const opts = Array.isArray(poll.options)
+    ? poll.options.map((o) => o?.optionName?.trim()).filter((x): x is string => Boolean(x))
+    : [];
+  if (!question && opts.length === 0) return undefined;
+
+  const count = poll.selectableOptionsCount ?? 1;
+  const choiceHint =
+    count === 0 ? "multiple choice" : count > 1 ? `up to ${count} choices` : "single choice";
+  const optsText = opts.map((o, idx) => `${idx + 1}. ${o}`).join(" | ");
+  return `[Poll: "${question || "Untitled"}"${optsText ? ` | Options: ${optsText}` : ""} (${choiceHint})]`;
+}
+
 export function extractMessageText(msg: proto.IWebMessageInfo): string | null {
   const m = unwrapMessageContent(msg.message);
   if (!m) return null;
+
+  const pollText = formatPollText(getPollCreationContent(m));
+  const locationText =
+    formatLocationText(m.locationMessage, false) ??
+    formatLocationText(m.liveLocationMessage, true);
+  const contactText = formatContactsText(m);
 
   const text =
     m.conversation ??
@@ -55,6 +166,9 @@ export function extractMessageText(msg: proto.IWebMessageInfo): string | null {
     (m.documentMessage
       ? m.documentMessage.caption?.trim() || `[Document: ${m.documentMessage.fileName || "document"}]`
       : undefined) ??
+    locationText ??
+    contactText ??
+    pollText ??
     (m as any).buttonsResponseMessage?.selectedButtonId ??
     (m as any).listResponseMessage?.singleSelectReply?.selectedRowId ??
     (m as any).templateButtonReplyMessage?.selectedId;
@@ -88,10 +202,16 @@ export function extractMessageInfo(msg: proto.IWebMessageInfo): ExtractedMessage
     senderLid = userPart;
   }
 
+  const pollContent = getPollCreationContent(m);
   const contextInfo =
     m.extendedTextMessage?.contextInfo ??
     m.imageMessage?.contextInfo ??
     m.audioMessage?.contextInfo ??
+    m.locationMessage?.contextInfo ??
+    m.liveLocationMessage?.contextInfo ??
+    m.contactMessage?.contextInfo ??
+    m.contactsArrayMessage?.contextInfo ??
+    pollContent?.contextInfo ??
     (m as any).buttonsResponseMessage?.contextInfo ??
     (m as any).listResponseMessage?.contextInfo;
 
@@ -225,7 +345,71 @@ export function extractMessageInfo(msg: proto.IWebMessageInfo): ExtractedMessage
     };
   }
 
-  // 3. Audio / Voice message
+  // 5. Location / Live Location message
+  const locText =
+    formatLocationText(m.locationMessage, false) ??
+    formatLocationText(m.liveLocationMessage, true);
+  if (locText) {
+    const locContext = m.locationMessage?.contextInfo ?? m.liveLocationMessage?.contextInfo;
+    const mentionedJids = locContext?.mentionedJid ?? [];
+    return {
+      chatJid,
+      senderJid,
+      senderName,
+      senderPhone,
+      senderLid,
+      fromMe,
+      messageId,
+      kind: "location",
+      text: locText,
+      mentionedJids: mentionedJids.filter(Boolean) as string[],
+      quoted,
+      rawMessage: msg,
+    };
+  }
+
+  // 6. Contact Card / vCard(s) message
+  const contactText = formatContactsText(m);
+  if (contactText) {
+    const contactCtx = m.contactMessage?.contextInfo ?? m.contactsArrayMessage?.contextInfo;
+    const mentionedJids = contactCtx?.mentionedJid ?? [];
+    return {
+      chatJid,
+      senderJid,
+      senderName,
+      senderPhone,
+      senderLid,
+      fromMe,
+      messageId,
+      kind: "contact",
+      text: contactText,
+      mentionedJids: mentionedJids.filter(Boolean) as string[],
+      quoted,
+      rawMessage: msg,
+    };
+  }
+
+  // 7. Poll creation message
+  const pollText = formatPollText(pollContent);
+  if (pollText) {
+    const mentionedJids = pollContent?.contextInfo?.mentionedJid ?? [];
+    return {
+      chatJid,
+      senderJid,
+      senderName,
+      senderPhone,
+      senderLid,
+      fromMe,
+      messageId,
+      kind: "poll",
+      text: pollText,
+      mentionedJids: mentionedJids.filter(Boolean) as string[],
+      quoted,
+      rawMessage: msg,
+    };
+  }
+
+  // 8. Audio / Voice message
   if (m.audioMessage) {
     const mentionedJids = m.audioMessage.contextInfo?.mentionedJid ?? [];
     return {

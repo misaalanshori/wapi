@@ -431,7 +431,7 @@ describe("WhatsAppLink message handling", () => {
     link.attachSocketEvents(mockSocket);
 
     const videoKey = { remoteJid: "chat-1@s.whatsapp.net", id: "vid-1", fromMe: false };
-    const locationKey = { remoteJid: "group-1@g.us", participant: "111@s.whatsapp.net", id: "loc-1", fromMe: false };
+    const eventKey = { remoteJid: "group-1@g.us", participant: "111@s.whatsapp.net", id: "evt-1", fromMe: false };
     const storyKey = { remoteJid: "status@broadcast", id: "story-1", fromMe: false };
     const selfVideoKey = { remoteJid: "chat-1@s.whatsapp.net", id: "self-vid", fromMe: true };
     const protoKey = { remoteJid: "chat-1@s.whatsapp.net", id: "proto-1", fromMe: false };
@@ -441,7 +441,7 @@ describe("WhatsAppLink message handling", () => {
       type: "notify",
       messages: [
         { key: videoKey, message: { videoMessage: { mimetype: "video/mp4" } } },
-        { key: locationKey, message: { locationMessage: { degreesLatitude: 0, degreesLongitude: 0 } } },
+        { key: eventKey, message: { eventMessage: { name: "Standup" } } },
         { key: storyKey, message: { videoMessage: { mimetype: "video/mp4" } } },
         { key: selfVideoKey, message: { videoMessage: { mimetype: "video/mp4" } } },
         { key: protoKey, message: { protocolMessage: { type: 0 } } },
@@ -452,7 +452,7 @@ describe("WhatsAppLink message handling", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(mockSocket.readMessages).toHaveBeenCalledTimes(2);
     expect(mockSocket.readMessages).toHaveBeenNthCalledWith(1, [videoKey]);
-    expect(mockSocket.readMessages).toHaveBeenNthCalledWith(2, [locationKey]);
+    expect(mockSocket.readMessages).toHaveBeenNthCalledWith(2, [eventKey]);
   });
 
   it("does not mark non-extracted user media read when readAllMessages is false", async () => {
@@ -519,5 +519,24 @@ describe("WhatsAppLink message handling", () => {
       { messageId: reactId }
     );
     expect(echoTracker.isSelfEcho(reactId)).toBe(true);
+
+    const pollId = await link.sendPoll("group-1@g.us", {
+      question: "Best day?",
+      values: ["Sat", "Sun"],
+      selectableCount: 1,
+      quoted: quotedMsg,
+    });
+    expect(mockSocket.sendMessage).toHaveBeenCalledWith(
+      "group-1@g.us",
+      {
+        poll: {
+          name: "Best day?",
+          values: ["Sat", "Sun"],
+          selectableCount: 1,
+        },
+      },
+      { messageId: pollId, quoted: quotedMsg }
+    );
+    expect(echoTracker.isSelfEcho(pollId)).toBe(true);
   });
 });

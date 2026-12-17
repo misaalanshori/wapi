@@ -1,5 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { extractMessageInfo, formatUserPromptWithAttribution } from "../src/message-extractor.js";
+import Database from "better-sqlite3";
+import {
+  extractMessageInfo,
+  formatUserPromptWithAttribution,
+  parseVcardSummary,
+} from "../src/message-extractor.js";
+import { ChatHistoryStore } from "../src/chat-history-store.js";
 import type { proto } from "@whiskeysockets/baileys";
 
 describe("extractMessageInfo", () => {
@@ -285,6 +291,146 @@ describe("extractMessageInfo", () => {
       },
     };
     expect(extractMessageInfo(listMsg)?.text).toBe("ITEM_42");
+  });
+
+  it("extracts static and live location messages", () => {
+    const locMsg: proto.IWebMessageInfo = {
+      key: { remoteJid: "user@s.whatsapp.net", id: "loc-1" },
+      message: {
+        locationMessage: {
+          degreesLatitude: -6.208763,
+          degreesLongitude: 106.845599,
+          name: "Monas",
+          address: "Jakarta Pusat",
+          comment: "Meet at main gate",
+        },
+      },
+    };
+    const info = extractMessageInfo(locMsg);
+    expect(info?.kind).toBe("location");
+    expect(info?.text).toBe(
+      '[Location: Monas — Jakarta Pusat (-6.208763, 106.845599) | "Meet at main gate"]'
+    );
+
+    const liveMsg: proto.IWebMessageInfo = {
+      key: { remoteJid: "group@g.us", participant: "111@s.whatsapp.net", id: "loc-live-1" },
+      message: {
+        liveLocationMessage: {
+          degreesLatitude: -6.175392,
+          degreesLongitude: 106.827153,
+          caption: "On my way",
+        },
+      },
+    };
+    const liveInfo = extractMessageInfo(liveMsg);
+    expect(liveInfo?.kind).toBe("location");
+    expect(liveInfo?.text).toBe('[Location (Live): -6.175392, 106.827153 | "On my way"]');
+  });
+
+  it("extracts single contact vCards and contactsArrayMessage, and supports quoted contacts/locations", () => {
+    const vcard = [
+      "BEGIN:VCARD",
+      "VERSION:3.0",
+      "FN:Alice Dev",
+      "ORG:OpenDesign;",
+      "TEL;type=CELL;waid=62812345678:+62 812-3456-78",
+      "EMAIL:alice@example.com",
+      "END:VCARD",
+    ].join("\n");
+
+    expect(parseVcardSummary(vcard, "Fallback")).toBe(
+      "Alice Dev (+62 812-3456-78, alice@example.com, OpenDesign)"
+    );
+
+    const singleContact: proto.IWebMessageInfo = {
+      key: { remoteJid: "user@s.whatsapp.net", id: "c-1" },
+      message: {
+        contactMessage: {
+          displayName: "Alice Dev",
+          vcard,
+        },
+      },
+    };
+    const singleInfo = extractMessageInfo(singleContact);
+    expect(singleInfo?.kind).toBe("contact");
+    expect(singleInfo?.text).toBe(
+      "[Contact: Alice Dev (+62 812-3456-78, alice@example.com, OpenDesign)]"
+    );
+
+    const arrayContacts: proto.IWebMessageInfo = {
+      key: { remoteJid: "group@g.us", id: "c-arr-1" },
+      message: {
+        contactsArrayMessage: {
+          contacts: [
+            { displayName: "Bob", vcard: "BEGIN:VCARD\nFN:Bob\nTEL:+628111\nEND:VCARD" },
+            { displayName: "Cara", vcard: "BEGIN:VCARD\nFN:Cara\nTEL;waid=628222:\nEND:VCARD" },
+          ],
+        },
+      },
+    };
+    const arrInfo = extractMessageInfo(arrayContacts);
+    expect(arrInfo?.kind).toBe("contact");
+    expect(arrInfo?.text).toBe("[Contacts (2): Bob (+628111); Cara (+628222)]");
+
+    // Quoted location renders nicely inside reply attribution
+    const quotedLocReply: proto.IWebMessageInfo = {
+      key: { remoteJid: "group@g.us", participant: "111@s.whatsapp.net", id: "rep-loc-1" },
+      message: {
+        extendedTextMessage: {
+          text: "@bot find cafes near this",
+          contextInfo: {
+            participant: "222@s.whatsapp.net",
+            stanzaId: "loc-1",
+            quotedMessage: {
+              locationMessage: {
+                degreesLatitude: -6.2,
+                degreesLongitude: 106.8,
+                name: "Coffee Spot",
+              },
+            },
+          },
+        },
+      },
+    };
+    expect(extractMessageInfo(quotedLocReply)?.quoted?.text).toBe(
+      "[Location: Coffee Spot (-6.2, 106.8)]"
+    );
+  });
+
+  it("extracts inbound polls (including V3) and archives native types into ChatHistoryStore", () => {
+    const pollMsg: proto.IWebMessageInfo = {
+      key: { remoteJid: "group@g.us", participant: "111@s.whatsapp.net", id: "poll-1" },
+      messageTimestamp: 1700000500,
+      message: {
+        pollCreationMessageV3: {
+          name: "Friday dinner?",
+          options: [{ optionName: "Ramen" }, { optionName: "Tacos" }],
+          selectableOptionsCount: 1,
+        },
+      },
+    };
+    const info = extractMessageInfo(pollMsg);
+    expect(info?.kind).toBe("poll");
+    expect(info?.text).toBe('[Poll: "Friday dinner?" | Options: 1. Ramen | 2. Tacos (single choice)]');
+
+    const db = new Database(":memory:");
+    const store = new ChatHistoryStore(db);
+    try {
+      const ingested = store.ingestRawMessages([
+        pollMsg,
+        {
+          key: { remoteJid: "group@g.us", participant: "111@s.whatsapp.net", id: "loc-arch-1" },
+          messageTimestamp: 1700000510,
+          message: { locationMessage: { degreesLatitude: -6.2, degreesLongitude: 106.8, name: "Office" } },
+        } as any,
+      ]);
+      expect(ingested).toBe(2);
+      const hits = store.searchMessages({ chatJid: "group@g.us", query: "Ramen" });
+      expect(hits).toHaveLength(1);
+      expect(hits[0].kind).toBe("poll");
+    } finally {
+      store.close();
+    }
   });
 });
 
