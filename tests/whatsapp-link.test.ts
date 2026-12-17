@@ -430,7 +430,7 @@ describe("WhatsAppLink message handling", () => {
 
     link.attachSocketEvents(mockSocket);
 
-    const videoKey = { remoteJid: "chat-1@s.whatsapp.net", id: "vid-1", fromMe: false };
+    const albumKey = { remoteJid: "chat-1@s.whatsapp.net", id: "alb-1", fromMe: false };
     const eventKey = { remoteJid: "group-1@g.us", participant: "111@s.whatsapp.net", id: "evt-1", fromMe: false };
     const storyKey = { remoteJid: "status@broadcast", id: "story-1", fromMe: false };
     const selfVideoKey = { remoteJid: "chat-1@s.whatsapp.net", id: "self-vid", fromMe: true };
@@ -440,7 +440,7 @@ describe("WhatsAppLink message handling", () => {
     events.emit("messages.upsert", {
       type: "notify",
       messages: [
-        { key: videoKey, message: { videoMessage: { mimetype: "video/mp4" } } },
+        { key: albumKey, message: { albumMessage: { expectedImageCount: 3 } } },
         { key: eventKey, message: { eventMessage: { name: "Standup" } } },
         { key: storyKey, message: { videoMessage: { mimetype: "video/mp4" } } },
         { key: selfVideoKey, message: { videoMessage: { mimetype: "video/mp4" } } },
@@ -451,7 +451,7 @@ describe("WhatsAppLink message handling", () => {
 
     await new Promise((r) => setTimeout(r, 20));
     expect(mockSocket.readMessages).toHaveBeenCalledTimes(2);
-    expect(mockSocket.readMessages).toHaveBeenNthCalledWith(1, [videoKey]);
+    expect(mockSocket.readMessages).toHaveBeenNthCalledWith(1, [albumKey]);
     expect(mockSocket.readMessages).toHaveBeenNthCalledWith(2, [eventKey]);
   });
 

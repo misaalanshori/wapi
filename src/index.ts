@@ -223,7 +223,8 @@ export interface InboundMessageHandlerDeps {
     | "sendPresenceUpdate"
     | "markAsRead"
   >;
-  mediaManager: Pick<MediaManager, "downloadAndSaveImage" | "downloadAndSaveDocument">;
+  mediaManager: Pick<MediaManager, "downloadAndSaveImage" | "downloadAndSaveDocument"> &
+    Partial<Pick<MediaManager, "downloadAndProcessVideo">>;
   chatHistoryBuffer: ChatHistoryBuffer;
   chatHistoryStore?: Pick<ChatHistoryStore, "attachMediaPath">;
   groupMetadataCache: Map<string, GroupMetadataCacheEntry>;
@@ -474,12 +475,50 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
           }
         }
 
-        // If current message has no image, but quotes an image or sticker, download quoted media
+        if (decision.kind === "video" && decision.rawMessage && mediaManager.downloadAndProcessVideo) {
+          try {
+            const saved = await mediaManager.downloadAndProcessVideo(
+              decision.sessionId,
+              decision.rawMessage,
+              sock
+            );
+            if (msg.messageId) {
+              chatHistoryStore?.attachMediaPath(msg.chatJid, msg.messageId, saved.filePath);
+            }
+            if (saved.frames.length > 0) {
+              images = saved.frames.map((f) => ({
+                type: "image",
+                data: f.base64Data,
+                mimeType: f.mimeType,
+              }));
+            }
+            const sizeKb = Math.round(saved.sizeBytes / 1024);
+            const durPart = saved.durationSeconds ? `${saved.durationSeconds}s, ` : "";
+            const vidNotice = `[Attached Video: "${saved.fileName}" saved at "${saved.filePath}" (${durPart}${sizeKb} KB, ${saved.frames.length} keyframe(s) attached)]`;
+            promptText = promptText ? `${vidNotice}\n${promptText}` : vidNotice;
+          } catch (mediaErr: any) {
+            slot?.abort();
+            logger.error({ err: mediaErr, sessionId: decision.sessionId }, "Failed to process video message");
+            if (messageKey) {
+              await waLink.markAsRead(messageKey);
+            }
+            const tooLarge = /exceeds maximum allowed size/i.test(String(mediaErr?.message || ""));
+            await waLink.sendMessage(
+              msg.chatJid,
+              tooLarge
+                ? "Sorry, that video is too large to process (max 15 MB)."
+                : "Failed to process video. Please try sending a shorter clip."
+            );
+            return;
+          }
+        }
+
+        // If current message has no image, but quotes an image, sticker, or video, download quoted media
         const quotedUnwrapped = unwrapMessageContent(msg.quoted?.rawMessage?.message);
-        const hasQuotedMedia = Boolean(
+        const hasQuotedImage = Boolean(
           quotedUnwrapped?.imageMessage || quotedUnwrapped?.stickerMessage
         );
-        if (!images && hasQuotedMedia && msg.quoted?.rawMessage) {
+        if (!images && hasQuotedImage && msg.quoted?.rawMessage) {
           try {
             const saved = await mediaManager.downloadAndSaveImage(
               decision.sessionId,
@@ -503,6 +542,32 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
               { err: mediaErr, sessionId: decision.sessionId },
               "Could not download quoted media; proceeding with text prompt"
             );
+          }
+        }
+
+        // If current message has no image/video, and quotes a videoMessage, attach quoted video frames
+        if (!images && quotedUnwrapped?.videoMessage && msg.quoted?.rawMessage && mediaManager.downloadAndProcessVideo) {
+          try {
+            const saved = await mediaManager.downloadAndProcessVideo(
+              decision.sessionId,
+              msg.quoted.rawMessage,
+              sock
+            );
+            if (msg.quoted.stanzaId) {
+              chatHistoryStore?.attachMediaPath(msg.chatJid, msg.quoted.stanzaId, saved.filePath);
+            }
+            if (saved.frames.length > 0) {
+              images = saved.frames.map((f) => ({
+                type: "image",
+                data: f.base64Data,
+                mimeType: f.mimeType,
+              }));
+            }
+            const sizeKb = Math.round(saved.sizeBytes / 1024);
+            const quotedVidNotice = `[Quoted Video: "${saved.fileName}" saved at "${saved.filePath}" (${sizeKb} KB, ${saved.frames.length} keyframe(s) attached)]`;
+            promptText = `${quotedVidNotice}\n${promptText}`;
+          } catch (mediaErr) {
+            logger.debug({ err: mediaErr, sessionId: decision.sessionId }, "Could not process quoted video");
           }
         }
 

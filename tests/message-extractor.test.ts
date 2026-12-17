@@ -432,6 +432,45 @@ describe("extractMessageInfo", () => {
       store.close();
     }
   });
+
+  it("extracts video messages and quoted video snippets", () => {
+    const vidMsg: proto.IWebMessageInfo = {
+      key: { remoteJid: "user@s.whatsapp.net", id: "vid-1" },
+      message: {
+        videoMessage: {
+          caption: "Screen recording of crash",
+          mimetype: "video/mp4",
+          seconds: 8,
+          fileLength: 102400 as any,
+        },
+      },
+    };
+    const info = extractMessageInfo(vidMsg);
+    expect(info?.kind).toBe("video");
+    expect(info?.text).toBe("Screen recording of crash");
+    expect(info?.mediaInfo).toEqual({
+      mimeType: "video/mp4",
+      seconds: 8,
+      fileLength: 102400,
+    });
+
+    const quotedVidReply: proto.IWebMessageInfo = {
+      key: { remoteJid: "group@g.us", participant: "111@s.whatsapp.net", id: "rep-vid-1" },
+      message: {
+        extendedTextMessage: {
+          text: "@bot what happened at second 3?",
+          contextInfo: {
+            participant: "222@s.whatsapp.net",
+            stanzaId: "vid-0",
+            quotedMessage: {
+              videoMessage: { mimetype: "video/mp4", gifPlayback: false },
+            },
+          },
+        },
+      },
+    };
+    expect(extractMessageInfo(quotedVidReply)?.quoted?.text).toBe("[Video]");
+  });
 });
 
 describe("formatUserPromptWithAttribution", () => {

@@ -3,6 +3,7 @@ import type { proto } from "@whiskeysockets/baileys";
 export type MessageKind =
   | "text"
   | "image"
+  | "video"
   | "audio"
   | "document"
   | "location"
@@ -162,6 +163,9 @@ export function extractMessageText(msg: proto.IWebMessageInfo): string | null {
     m.conversation ??
     m.extendedTextMessage?.text ??
     m.imageMessage?.caption ??
+    (m.videoMessage
+      ? m.videoMessage.caption?.trim() || (m.videoMessage.gifPlayback ? "[GIF]" : "[Video]")
+      : undefined) ??
     (m.stickerMessage ? (m.stickerMessage.isAnimated ? "[Animated Sticker]" : "[Sticker]") : undefined) ??
     (m.documentMessage
       ? m.documentMessage.caption?.trim() || `[Document: ${m.documentMessage.fileName || "document"}]`
@@ -206,6 +210,7 @@ export function extractMessageInfo(msg: proto.IWebMessageInfo): ExtractedMessage
   const contextInfo =
     m.extendedTextMessage?.contextInfo ??
     m.imageMessage?.contextInfo ??
+    m.videoMessage?.contextInfo ??
     m.audioMessage?.contextInfo ??
     m.locationMessage?.contextInfo ??
     m.liveLocationMessage?.contextInfo ??
@@ -409,7 +414,32 @@ export function extractMessageInfo(msg: proto.IWebMessageInfo): ExtractedMessage
     };
   }
 
-  // 8. Audio / Voice message
+  // 8. Video / Screen-Recording message
+  if (m.videoMessage) {
+    const caption = m.videoMessage.caption ?? "";
+    const mentionedJids = m.videoMessage.contextInfo?.mentionedJid ?? [];
+    return {
+      chatJid,
+      senderJid,
+      senderName,
+      senderPhone,
+      senderLid,
+      fromMe,
+      messageId,
+      kind: "video",
+      text: caption,
+      mentionedJids: mentionedJids.filter(Boolean) as string[],
+      quoted,
+      rawMessage: msg,
+      mediaInfo: {
+        mimeType: m.videoMessage.mimetype ?? "video/mp4",
+        seconds: m.videoMessage.seconds ?? undefined,
+        fileLength: (m.videoMessage.fileLength as any) ? Number(m.videoMessage.fileLength) : undefined,
+      },
+    };
+  }
+
+  // 9. Audio / Voice message
   if (m.audioMessage) {
     const mentionedJids = m.audioMessage.contextInfo?.mentionedJid ?? [];
     return {

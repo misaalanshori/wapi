@@ -1,7 +1,26 @@
 import fs from "fs/promises";
 import path from "path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { downloadMediaMessage, type proto } from "@whiskeysockets/baileys";
 import { unwrapMessageContent } from "./message-extractor.js";
+
+const execFileAsync = promisify(execFile);
+
+export interface VideoFrameResult {
+  filePath: string;
+  base64Data: string;
+  mimeType: string;
+}
+
+export interface SavedVideoResult {
+  filePath: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  durationSeconds?: number;
+  frames: VideoFrameResult[];
+}
 
 export interface SavedMediaResult {
   filePath: string;
@@ -21,20 +40,78 @@ export interface MediaManagerOptions {
   dataDir: string;
   maxMediaPerSession?: number;
   maxBytes?: number;
+  maxVideoBytes?: number;
   downloadFn?: (rawMessage: proto.IWebMessageInfo) => Promise<Buffer>;
+  extractVideoFramesFn?: (videoPath: string, outDir: string, maxFrames: number) => Promise<string[]>;
+}
+
+/**
+ * Extracts up to `maxFrames` representative JPEG frames from a local video file using ffmpeg.
+ * Returns `[]` gracefully if ffmpeg is unavailable or fails.
+ */
+export async function extractVideoFramesWithFfmpeg(
+  videoPath: string,
+  outDir: string,
+  maxFrames: number
+): Promise<string[]> {
+  try {
+    await fs.mkdir(outDir, { recursive: true });
+    let durationSec = 0;
+    try {
+      const { stdout } = await execFileAsync(
+        "ffprobe",
+        ["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", videoPath],
+        { timeout: 10_000 }
+      );
+      const parsed = parseFloat(stdout.trim());
+      if (Number.isFinite(parsed) && parsed > 0) {
+        durationSec = parsed;
+      }
+    } catch {
+      // fall back to default sampling rate
+    }
+
+    const fpsFilter =
+      durationSec > 1 && maxFrames > 1
+        ? `fps=${(maxFrames / durationSec).toFixed(4)},scale='min(1024,iw)':-2`
+        : `fps=1,scale='min(1024,iw)':-2`;
+
+    const pattern = path.join(outDir, "frame-%02d.jpg");
+    await execFileAsync(
+      "ffmpeg",
+      ["-y", "-i", videoPath, "-vf", fpsFilter, "-q:v", "4", "-frames:v", String(maxFrames), pattern],
+      { timeout: 30_000 }
+    );
+
+    const files = (await fs.readdir(outDir))
+      .filter((f) => /^frame-\d+\.jpg$/i.test(f))
+      .sort()
+      .slice(0, maxFrames);
+    return files.map((f) => path.join(outDir, f));
+  } catch {
+    return [];
+  }
 }
 
 export class MediaManager {
   private readonly dataDir: string;
   private readonly maxMediaPerSession: number;
   private readonly maxBytes: number;
+  private readonly maxVideoBytes: number;
   private readonly downloadFn?: (rawMessage: proto.IWebMessageInfo) => Promise<Buffer>;
+  private readonly extractVideoFramesFn: (
+    videoPath: string,
+    outDir: string,
+    maxFrames: number
+  ) => Promise<string[]>;
 
   constructor(options: MediaManagerOptions) {
     this.dataDir = options.dataDir;
     this.maxMediaPerSession = options.maxMediaPerSession ?? 50;
     this.maxBytes = options.maxBytes ?? 10 * 1024 * 1024; // 10MB default
+    this.maxVideoBytes = options.maxVideoBytes ?? 15 * 1024 * 1024; // 15MB default
     this.downloadFn = options.downloadFn;
+    this.extractVideoFramesFn = options.extractVideoFramesFn ?? extractVideoFramesWithFfmpeg;
   }
 
   getMediaDir(sessionId: string): string {
@@ -170,6 +247,81 @@ export class MediaManager {
       fileName: safeBaseName,
       mimeType,
       sizeBytes: buffer.length,
+    };
+  }
+
+  async downloadAndProcessVideo(
+    sessionId: string,
+    rawMessage: proto.IWebMessageInfo,
+    sock?: any,
+    maxFrames = 4
+  ): Promise<SavedVideoResult> {
+    const unwrapped = unwrapMessageContent(rawMessage.message);
+    const vid = unwrapped?.videoMessage;
+    const declaredSize = vid?.fileLength ? Number(vid.fileLength) : 0;
+    if (Number.isFinite(declaredSize) && declaredSize > this.maxVideoBytes) {
+      throw new Error(
+        `Video size (${declaredSize} bytes) exceeds maximum allowed size (${this.maxVideoBytes} bytes)`
+      );
+    }
+
+    const mimeType = vid?.mimetype || "video/mp4";
+    const durationSeconds = vid?.seconds ?? undefined;
+    const msgId = rawMessage.key?.id || `vid-${Date.now()}`;
+
+    let buffer: Buffer;
+    if (this.downloadFn) {
+      buffer = await this.downloadFn(rawMessage);
+    } else {
+      buffer = await downloadMediaMessage(
+        rawMessage as any,
+        "buffer",
+        {},
+        {
+          logger: undefined as any,
+          reuploadRequest: sock?.updateMediaMessage,
+        }
+      );
+    }
+
+    if (buffer.length > this.maxVideoBytes) {
+      throw new Error(
+        `Video size (${buffer.length} bytes) exceeds maximum allowed size (${this.maxVideoBytes} bytes)`
+      );
+    }
+
+    const mediaDir = this.getMediaDir(sessionId);
+    await fs.mkdir(mediaDir, { recursive: true });
+
+    const safeId = msgId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const fileName = `${safeId}.mp4`;
+    const filePath = path.join(mediaDir, fileName);
+    await fs.writeFile(filePath, buffer);
+    await this.pruneMedia(sessionId);
+
+    const framesDir = path.join(mediaDir, `${safeId}-frames`);
+    const framePaths = await this.extractVideoFramesFn(filePath, framesDir, maxFrames).catch(() => []);
+    const frames: VideoFrameResult[] = [];
+    for (const fp of framePaths.slice(0, maxFrames)) {
+      try {
+        const frameBuf = await fs.readFile(fp);
+        frames.push({
+          filePath: fp,
+          base64Data: frameBuf.toString("base64"),
+          mimeType: "image/jpeg",
+        });
+      } catch {
+        // skip unreadable frame
+      }
+    }
+
+    return {
+      filePath,
+      fileName,
+      mimeType,
+      sizeBytes: buffer.length,
+      durationSeconds,
+      frames,
     };
   }
 

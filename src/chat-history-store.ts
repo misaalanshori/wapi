@@ -334,6 +334,8 @@ export class ChatHistoryStore {
             ? extracted.text
             : extracted.kind === "image"
             ? "[Image]"
+            : extracted.kind === "video"
+            ? "[Video]"
             : extracted.kind === "audio"
             ? "[Audio]"
             : extracted.kind === "document"

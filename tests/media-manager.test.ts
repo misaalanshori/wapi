@@ -150,4 +150,55 @@ describe("MediaManager", () => {
       manager.saveMedia(sessionId, "big-msg", bigBuffer, "image/jpeg")
     ).rejects.toThrow(/exceeds maximum allowed size/);
   });
+
+  it("downloads and extracts video keyframes via injected extractor and rejects oversized videos early", async () => {
+    const mockDownloadFn = vi.fn().mockResolvedValue(Buffer.from("fake-mp4-data"));
+    const customManager = new MediaManager({
+      dataDir: tmpDir,
+      maxVideoBytes: 500,
+      downloadFn: mockDownloadFn,
+      extractVideoFramesFn: async (_videoPath, outDir, maxFrames) => {
+        await fs.mkdir(outDir, { recursive: true });
+        const f1 = path.join(outDir, "frame-01.jpg");
+        const f2 = path.join(outDir, "frame-02.jpg");
+        await fs.writeFile(f1, "jpeg-frame-1");
+        await fs.writeFile(f2, "jpeg-frame-2");
+        return [f1, f2].slice(0, maxFrames);
+      },
+    });
+
+    // Oversized declared fileLength rejects before downloading
+    await expect(
+      customManager.downloadAndProcessVideo("uuid-vid", {
+        key: { id: "vid-big" },
+        message: { videoMessage: { mimetype: "video/mp4", fileLength: 1000 as any } },
+      } as any)
+    ).rejects.toThrow(/exceeds maximum allowed size/);
+    expect(mockDownloadFn).not.toHaveBeenCalled();
+
+    const saved = await customManager.downloadAndProcessVideo("uuid-vid", {
+      key: { id: "vid-ok" },
+      message: { videoMessage: { mimetype: "video/mp4", seconds: 6, fileLength: 13 as any } },
+    } as any);
+
+    expect(saved.fileName).toBe("vid-ok.mp4");
+    expect(saved.durationSeconds).toBe(6);
+    expect(saved.frames).toHaveLength(2);
+    expect(saved.frames[0].base64Data).toBe(Buffer.from("jpeg-frame-1").toString("base64"));
+
+    // Frame extraction failure falls back cleanly to 0 frames
+    const failingFrameManager = new MediaManager({
+      dataDir: tmpDir,
+      maxVideoBytes: 500,
+      downloadFn: vi.fn().mockResolvedValue(Buffer.from("fake-mp4-2")),
+      extractVideoFramesFn: async () => {
+        throw new Error("ffmpeg missing");
+      },
+    });
+    const savedNoFrames = await failingFrameManager.downloadAndProcessVideo("uuid-vid", {
+      key: { id: "vid-nof" },
+      message: { videoMessage: { mimetype: "video/mp4" } },
+    } as any);
+    expect(savedNoFrames.frames).toEqual([]);
+  });
 });
