@@ -5,8 +5,8 @@ description: Send an immediate standalone text message to the active WhatsApp ch
 
 # Mid-Turn WhatsApp Messaging
 
-You have a session-scoped `send_message` tool (`text`) locked exclusively to the active `chatJid`.
-Use it to push real-time text updates into WhatsApp **before** your current turn ends.
+You have a session-scoped `send_message` tool (`text`, optional `replyToMessageId`) locked exclusively to the active `chatJid`.
+Use it to push real-time text updates into WhatsApp **before** your current turn ends, or to swipe-reply/quote a specific message via `replyToMessageId` (using `msg:<id>` or `id:<messageId>` from `chat_history`).
 
 ## When to Use vs. When Not to Use
 - **Use `send_message` for:**

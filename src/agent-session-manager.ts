@@ -13,6 +13,7 @@ import { registerScheduleTool } from "./schedule-tool.js";
 import { registerHookTool } from "./hook-tool.js";
 import { registerSendFileTool, type SendFileSender } from "./send-file-tool.js";
 import { registerSendMessageTool, type SendMessageSender } from "./send-message-tool.js";
+import { registerReactTool, type ReactSender } from "./react-tool.js";
 import { registerChatHistoryTool, type ChatHistoryFetcher } from "./chat-history-tool.js";
 import type { ChatHistoryStore } from "./chat-history-store.js";
 import type { SchedulerEngine } from "./scheduler-engine.js";
@@ -35,8 +36,9 @@ export type WaLinkTransport =
   | WhatsAppLink
   | {
       sendPresenceUpdate: (chatJid: string, presence: any) => Promise<any>;
-      sendMessage: (chatJid: string, text: string) => Promise<any>;
+      sendMessage: (chatJid: string, text: string, options?: any) => Promise<any>;
       sendFile?: any;
+      sendReaction?: (chatJid: string, targetKey: any, emoji: string) => Promise<any>;
       editMessage?: (chatJid: string, targetKey: any, newText: string) => Promise<any>;
       markAsRead?: (keys: any) => Promise<void>;
     };
@@ -91,10 +93,13 @@ export function buildDefaultPreamble(
     `A fired schedule's output goes straight to this WhatsApp chat, so make sure your response is something worth sending.`
   );
   lines.push(
-    `To send a file, image, document (PDF, CSV, TXT, etc.), or audio back to the user, use the 'send_file' tool with the local file path.`
+    `To send a file, image, document (PDF, CSV, TXT, etc.), or audio back to the user, use the 'send_file' tool with the local file path (supports optional 'replyToMessageId').`
   );
   lines.push(
-    `To send an immediate standalone text message to this chat mid-turn (for example, a heads-up or intermediate result before long work), use the 'send_message' tool. Your final assistant response at the end of a turn is delivered automatically, so do not repeat text already sent via 'send_message'.`
+    `To send an immediate standalone text message to this chat mid-turn (for example, a heads-up or intermediate result before long work), use the 'send_message' tool (supports optional 'replyToMessageId' to quote a specific message). Your final assistant response at the end of a turn is delivered automatically, so do not repeat text already sent via 'send_message'.`
+  );
+  lines.push(
+    `To react with an emoji on a specific WhatsApp message without adding chat clutter (using its msg:<id> or chat_history ID), use the 'react' tool.`
   );
   lines.push(
     `To look up past messages in this WhatsApp chat by keyword, time range, or surrounding context, use the 'chat_history' tool.`
@@ -108,7 +113,19 @@ export function buildDefaultPreamble(
   return lines.join("\n");
 }
 
-export type OutboundToolSender = Partial<SendFileSender & SendMessageSender>;
+export type OutboundToolSender = Partial<SendFileSender & SendMessageSender & ReactSender>;
+
+function extractAckTargetKey(messageKey: any): any | null {
+  if (!messageKey) return null;
+  const keys = Array.isArray(messageKey) ? messageKey : [messageKey];
+  for (let i = keys.length - 1; i >= 0; i--) {
+    const k = keys[i];
+    if (k && typeof k.id === "string" && k.id.length > 0) {
+      return k;
+    }
+  }
+  return null;
+}
 
 export interface AgentSessionManagerOptions {
   dataDir: string;
@@ -122,6 +139,7 @@ export interface AgentSessionManagerOptions {
   presenceHeartbeatMs?: number;
   progressMinSteps?: number;
   progressMinSeconds?: number;
+  ackReaction?: string;
   ollamaHost?: string;
   opendesignBaseUrl?: string;
   compactionConfig?: CompactionConfig;
@@ -149,6 +167,7 @@ export class AgentSessionManager {
   private readonly presenceHeartbeatMs: number;
   private readonly progressMinSteps: number;
   private readonly progressMinSeconds: number;
+  private readonly ackReaction?: string;
   private readonly ollamaHost?: string;
   private readonly opendesignBaseUrl?: string;
   private readonly fallbackModel?: any;
@@ -171,6 +190,7 @@ export class AgentSessionManager {
   private readonly activeTurnSentTexts = new Map<string, Set<string>>();
   private readonly pendingCreations = new Map<string, Promise<AgentSession>>();
   private readonly sessionEpochs = new Map<string, number>();
+  private readonly recentMessageKeysByChat = new Map<string, Map<string, { key: any; text: string }>>();
 
   private getEpoch(sessionId: string): number {
     return this.sessionEpochs.get(sessionId) ?? 0;
@@ -194,6 +214,7 @@ export class AgentSessionManager {
     this.presenceHeartbeatMs = options.presenceHeartbeatMs ?? 7000;
     this.progressMinSteps = options.progressMinSteps ?? 3;
     this.progressMinSeconds = options.progressMinSeconds ?? 90;
+    this.ackReaction = options.ackReaction?.trim() || undefined;
     this.ollamaHost = options.ollamaHost;
     this.opendesignBaseUrl = options.opendesignBaseUrl;
     this.fallbackModel = options.fallbackModel;
@@ -362,35 +383,59 @@ export class AgentSessionManager {
         this.sessionSenders.get(sessionId) ?? sender ?? this.defaultSender;
       const isSessionActive = () =>
         this.getEpoch(sessionId) === startEpoch && this.sessionChatJids.get(sessionId) === chatJid;
+      const resolveQuoted = (messageId: string) => this.resolveQuotedMessage(chatJid, messageId);
+      const resolveMsgKey = (messageId: string) => this.resolveMessageKey(chatJid, messageId);
 
       defaultFactories.push(
-        registerSendFileTool(chatJid, sessionDir, {
-          sendFile: async (jid, payload) => {
-            if (!isSessionActive()) {
-              throw new Error("Session is no longer active for this chat");
-            }
-            const activeSender = resolveSender();
-            if (!activeSender || typeof activeSender.sendFile !== "function") {
-              throw new Error("WhatsApp file sender is not available");
-            }
-            return activeSender.sendFile(jid, payload);
+        registerSendFileTool(
+          chatJid,
+          sessionDir,
+          {
+            sendFile: async (jid, payload) => {
+              if (!isSessionActive()) {
+                throw new Error("Session is no longer active for this chat");
+              }
+              const activeSender = resolveSender();
+              if (!activeSender || typeof activeSender.sendFile !== "function") {
+                throw new Error("WhatsApp file sender is not available");
+              }
+              return activeSender.sendFile(jid, payload);
+            },
           },
-        }),
+          resolveQuoted
+        ),
         registerSendMessageTool(
           chatJid,
           {
-            sendMessage: async (jid, msgText) => {
+            sendMessage: async (jid, msgText, options) => {
               const activeSender = resolveSender();
               if (!activeSender || typeof activeSender.sendMessage !== "function") {
                 throw new Error("WhatsApp message sender is not available");
               }
-              return activeSender.sendMessage(jid, msgText);
+              return options
+                ? activeSender.sendMessage(jid, msgText, options)
+                : activeSender.sendMessage(jid, msgText);
             },
           },
           isSessionActive,
           (sentText) => {
             this.activeTurnSentTexts.get(sessionId)?.add(sentText);
-          }
+          },
+          resolveQuoted
+        ),
+        registerReactTool(
+          chatJid,
+          {
+            sendReaction: async (jid, targetKey, emoji) => {
+              const activeSender = resolveSender();
+              if (!activeSender || typeof activeSender.sendReaction !== "function") {
+                throw new Error("WhatsApp reaction sender is not available");
+              }
+              return activeSender.sendReaction(jid, targetKey, emoji);
+            },
+          },
+          resolveMsgKey,
+          isSessionActive
         )
       );
 
@@ -475,6 +520,7 @@ export class AgentSessionManager {
           ...(this.hookEngine ? ["hook"] : []),
           "send_file",
           "send_message",
+          "react",
           ...(this.chatHistoryStore ? ["chat_history"] : []),
         ],
         sessionManager,
@@ -563,11 +609,21 @@ export class AgentSessionManager {
       return null;
     }
     this.sessionSenders.set(sessionId, waLink as OutboundToolSender);
+    this.recordInboundMessageKeys(chatJid, text, messageKey);
     const sentMidTurnTexts = new Set<string>();
     this.activeTurnSentTexts.set(sessionId, sentMidTurnTexts);
 
     if (messageKey && typeof (waLink as any).markAsRead === "function") {
       await (waLink as any).markAsRead(messageKey).catch(() => {});
+    }
+    const ackTargetKey = extractAckTargetKey(messageKey);
+    const ackEmoji = this.ackReaction?.trim();
+    const shouldAck =
+      Boolean(ackEmoji) &&
+      Boolean(ackTargetKey) &&
+      typeof (waLink as any).sendReaction === "function";
+    if (shouldAck) {
+      await (waLink as any).sendReaction(chatJid, ackTargetKey, ackEmoji!).catch(() => {});
     }
     await waLink.sendPresenceUpdate(chatJid, "composing");
     let progressKey: { remoteJid: string; id: string; fromMe: boolean } | undefined;
@@ -692,6 +748,8 @@ export class AgentSessionManager {
                     .trim()
                     .replace(/\s+/g, " ");
                   argPreview = `: "${msgPreview.slice(0, 40)}${msgPreview.length > 40 ? "..." : ""}"`;
+                } else if (tc.name === "react" && tc.arguments?.emoji !== undefined) {
+                  argPreview = tc.arguments.emoji ? `: ${tc.arguments.emoji}` : ": clear";
                 }
                 progressSteps.push(`• 🛠 \`${tc.name}\`${argPreview}`);
               }
@@ -794,6 +852,9 @@ export class AgentSessionManager {
       clearInterval(heartbeat);
       await progressFlushChain;
       await finalizeProgressBubble();
+      if (shouldAck) {
+        await (waLink as any).sendReaction(chatJid, ackTargetKey, "").catch(() => {});
+      }
       await waLink.sendPresenceUpdate(chatJid, "paused");
     }
   }
@@ -938,6 +999,57 @@ export class AgentSessionManager {
   async handleOllamaCommand(commandText: string, _chatJid?: string): Promise<string> {
     const raw = commandText.replace(/^@\S+\s*/, "").trim();
     return executeOllamaCli(raw, { baseUrl: this.ollamaHost });
+  }
+
+  private recordInboundMessageKeys(chatJid: string, text: string, messageKey: any): void {
+    if (!messageKey) return;
+    const keys = Array.isArray(messageKey) ? messageKey : [messageKey];
+    let map = this.recentMessageKeysByChat.get(chatJid);
+    if (!map) {
+      map = new Map();
+      this.recentMessageKeysByChat.set(chatJid, map);
+    }
+    const preview = text.trim() || " ";
+    for (const k of keys) {
+      if (k && typeof k.id === "string" && k.id.length > 0) {
+        map.delete(k.id);
+        map.set(k.id, {
+          key: { ...k, remoteJid: k.remoteJid || chatJid },
+          text: preview,
+        });
+      }
+    }
+    while (map.size > 50) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+  }
+
+  private resolveMessageKey(chatJid: string, messageId: string): any | null {
+    const stored = this.chatHistoryStore?.getMessageById(chatJid, messageId);
+    if (stored?.rawKey) {
+      return stored.rawKey;
+    }
+    return this.recentMessageKeysByChat.get(chatJid)?.get(messageId)?.key ?? null;
+  }
+
+  private resolveQuotedMessage(chatJid: string, messageId: string): any | null {
+    const stored = this.chatHistoryStore?.getMessageById(chatJid, messageId);
+    if (stored?.rawKey) {
+      return {
+        key: stored.rawKey,
+        message: { conversation: stored.text || " " },
+      };
+    }
+    const cached = this.recentMessageKeysByChat.get(chatJid)?.get(messageId);
+    if (cached?.key) {
+      return {
+        key: cached.key,
+        message: { conversation: cached.text || " " },
+      };
+    }
+    return null;
   }
 
   async disposeSession(sessionId: string): Promise<void> {

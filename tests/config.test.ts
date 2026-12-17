@@ -214,4 +214,20 @@ describe("loadConfig", () => {
     process.env.MARK_ALL_READ = "true";
     expect(loadConfig().readAllMessages).toBe(true);
   });
+
+  it("loads optional ACK_REACTION with undefined default", () => {
+    process.env.SECRET_WORD = "secret";
+    process.env.PROVIDER = "mock";
+    process.env.PROVIDER_API_KEY = "key";
+    process.env.PROVIDER_MODEL_ID = "model";
+    delete process.env.ACK_REACTION;
+
+    expect(loadConfig().ackReaction).toBeUndefined();
+
+    process.env.ACK_REACTION = "  👀  ";
+    expect(loadConfig().ackReaction).toBe("👀");
+
+    process.env.ACK_REACTION = "   ";
+    expect(loadConfig().ackReaction).toBeUndefined();
+  });
 });

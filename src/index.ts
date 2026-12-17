@@ -221,6 +221,7 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
           senderLid: msg.senderLid,
           isGroup,
           groupSubject,
+          messageId: msg.messageId || undefined,
           quoted: msg.quoted,
           ambientContext,
         });
@@ -361,6 +362,7 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
           senderLid: msg.senderLid,
           isGroup,
           groupSubject,
+          messageId: msg.messageId || undefined,
           quoted: msg.quoted,
           ambientContext,
         });
@@ -504,13 +506,15 @@ export async function main() {
     compactionConfig: config.compaction,
     progressMinSteps: config.progressMinSteps,
     progressMinSeconds: config.progressMinSeconds,
+    ackReaction: config.ackReaction,
     ollamaHost: config.ollamaHost,
     opendesignBaseUrl: config.opendesignBaseUrl,
     schedulerEngine: scheduler,
     hookEngine,
     defaultSender: {
       sendFile: (jid, payload) => waLink.sendFile(jid, payload),
-      sendMessage: (jid, text) => waLink.sendMessage(jid, text),
+      sendMessage: (jid, text, options) => waLink.sendMessage(jid, text, undefined, options),
+      sendReaction: (jid, targetKey, emoji) => waLink.sendReaction(jid, targetKey, emoji),
     },
     chatHistoryStore,
     chatHistoryFetcher: {

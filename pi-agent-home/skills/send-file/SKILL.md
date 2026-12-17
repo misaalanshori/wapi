@@ -5,8 +5,8 @@ description: Send a local file, image, chart, audio clip, or document (PDF, CSV,
 
 # Sending Files & Media to WhatsApp
 
-You have a session-scoped `send_file` tool (`filePath`, optional `caption`, optional `fileName`) bound to the active `chatJid`.
-`filePath` accepts either a session-relative path (resolved from your session directory, e.g. `report.pdf` or `charts/summary.png`) or an absolute path.
+You have a session-scoped `send_file` tool (`filePath`, optional `caption`, optional `fileName`, optional `replyToMessageId`) bound to the active `chatJid`.
+`filePath` accepts either a session-relative path (resolved from your session directory, e.g. `report.pdf` or `charts/summary.png`) or an absolute path. Pass `replyToMessageId` (from `msg:<id>` or `chat_history`) to swipe-reply/quote a specific message when sending the file.
 
 ## Automatic Media Type Routing
 WAPI detects how to send the file from its file extension:

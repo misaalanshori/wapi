@@ -31,6 +31,7 @@ export interface AppConfig {
   minHookCooldownSeconds: number;
   defaultHookTtlSeconds: number;
   readAllMessages: boolean;
+  ackReaction?: string;
   ollamaHost?: string;
   opendesignBaseUrl?: string;
   compaction: CompactionConfig;
@@ -114,6 +115,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const rawReadAll = (env.READ_ALL_MESSAGES ?? env.MARK_ALL_READ)?.trim().toLowerCase();
   const readAllMessages =
     rawReadAll !== undefined && ["true", "1", "yes", "on"].includes(rawReadAll);
+  const ackReaction = env.ACK_REACTION?.trim() || undefined;
   const rawOllamaHost = env.OLLAMA_HOST?.trim();
   const ollamaHost =
     env.OLLAMA_BASE_URL?.trim() ||
@@ -192,6 +194,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     minHookCooldownSeconds,
     defaultHookTtlSeconds,
     readAllMessages,
+    ackReaction,
     ollamaHost,
     opendesignBaseUrl,
     compaction,

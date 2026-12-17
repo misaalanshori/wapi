@@ -478,4 +478,46 @@ describe("WhatsAppLink message handling", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(mockSocket.readMessages).not.toHaveBeenCalled();
   });
+
+  it("supports quoted replies on sendMessage/sendFile and emoji reactions via sendReaction", async () => {
+    const link = new WhatsAppLink({
+      authDir: "./test-auth",
+      echoTracker,
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+    });
+
+    link.attachSocketEvents(mockSocket);
+
+    const quotedMsg = {
+      key: { remoteJid: "group-1@g.us", participant: "111@s.whatsapp.net", id: "q-orig-1", fromMe: false },
+      message: { conversation: "hello" },
+    };
+
+    const replyId = await link.sendMessage("group-1@g.us", "Replying here", undefined, {
+      quoted: quotedMsg,
+    });
+    expect(mockSocket.sendMessage).toHaveBeenCalledWith(
+      "group-1@g.us",
+      { text: "Replying here", mentions: undefined },
+      { messageId: replyId, quoted: quotedMsg }
+    );
+
+    const reactId = await link.sendReaction(
+      "group-1@g.us",
+      { id: "q-orig-1", fromMe: false },
+      "👍"
+    );
+    expect(mockSocket.sendMessage).toHaveBeenCalledWith(
+      "group-1@g.us",
+      {
+        react: {
+          text: "👍",
+          key: { id: "q-orig-1", fromMe: false, remoteJid: "group-1@g.us" },
+        },
+      },
+      { messageId: reactId }
+    );
+    expect(echoTracker.isSelfEcho(reactId)).toBe(true);
+  });
 });

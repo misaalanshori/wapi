@@ -1,9 +1,14 @@
 import { Type } from "@sinclair/typebox";
+import type { proto } from "@whiskeysockets/baileys";
 import { stripTimeAwareTags } from "pi-time-aware";
 import { chunkMessage } from "./message-chunker.js";
 
 export interface SendMessageSender {
-  sendMessage: (chatJid: string, text: string) => Promise<string>;
+  sendMessage: (
+    chatJid: string,
+    text: string,
+    options?: { quoted?: proto.IWebMessageInfo }
+  ) => Promise<string>;
 }
 
 /**
@@ -15,7 +20,8 @@ export function registerSendMessageTool(
   chatJid: string,
   sender: SendMessageSender,
   isActiveEpoch?: () => boolean,
-  onSent?: (cleanText: string) => void
+  onSent?: (cleanText: string) => void,
+  resolveQuotedMessage?: (messageId: string) => proto.IWebMessageInfo | null
 ) {
   return (pi: any) => {
     pi.registerTool({
@@ -30,8 +36,17 @@ export function registerSendMessageTool(
           description:
             "The text message to send immediately to the active WhatsApp chat. Supports WhatsApp formatting and @phone mentions.",
         }),
+        replyToMessageId: Type.Optional(
+          Type.String({
+            description:
+              "Optional WhatsApp message ID (e.g. from msg:<id> or chat_history) to swipe-reply/quote in WhatsApp.",
+          })
+        ),
       }),
-      execute: async (_toolCallId: string, params: { text: string }) => {
+      execute: async (
+        _toolCallId: string,
+        params: { text: string; replyToMessageId?: string }
+      ) => {
         try {
           const cleanText = stripTimeAwareTags(params.text ?? "");
           if (!cleanText || cleanText.trim().length === 0) {
@@ -53,10 +68,29 @@ export function registerSendMessageTool(
             };
           }
 
+          let quoted: proto.IWebMessageInfo | undefined;
+          const replyId = params.replyToMessageId?.trim();
+          if (replyId) {
+            const resolved = resolveQuotedMessage?.(replyId) ?? null;
+            if (!resolved) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `Message ID "${replyId}" was not found in this chat.`,
+                  },
+                ],
+              };
+            }
+            quoted = resolved;
+          }
+
           const chunks = chunkMessage(cleanText, 4000);
           const messageIds: string[] = [];
 
-          for (const chunk of chunks) {
+          for (let i = 0; i < chunks.length; i++) {
+            const chunk = chunks[i];
             if (isActiveEpoch && !isActiveEpoch()) {
               return {
                 isError: true,
@@ -68,7 +102,10 @@ export function registerSendMessageTool(
                 ],
               };
             }
-            const msgId = await sender.sendMessage(chatJid, chunk);
+            const msgId =
+              i === 0 && quoted
+                ? await sender.sendMessage(chatJid, chunk, { quoted })
+                : await sender.sendMessage(chatJid, chunk);
             messageIds.push(msgId);
           }
 

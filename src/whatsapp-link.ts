@@ -538,7 +538,12 @@ export class WhatsAppLink {
     return Array.from(set);
   }
 
-  async sendMessage(chatJid: string, text: string, explicitMentions?: string[]): Promise<string> {
+  async sendMessage(
+    chatJid: string,
+    text: string,
+    explicitMentions?: string[],
+    options?: { quoted?: proto.IWebMessageInfo }
+  ): Promise<string> {
     if (!this.socket) {
       throw new Error("Cannot send message: WhatsApp socket is not connected");
     }
@@ -550,10 +555,15 @@ export class WhatsAppLink {
     const autoMentions = this.extractMentions(text, chatJid);
     const mentions = Array.from(new Set([...autoMentions, ...(explicitMentions || [])]));
 
+    const sendOpts: any = { messageId };
+    if (options?.quoted) {
+      sendOpts.quoted = options.quoted;
+    }
+
     await this.socket.sendMessage(
       chatJid,
       { text, mentions: mentions.length > 0 ? mentions : undefined },
-      { messageId }
+      sendOpts
     );
 
     return messageId;
@@ -561,7 +571,7 @@ export class WhatsAppLink {
 
   async sendFile(
     chatJid: string,
-    options: { filePath: string; caption?: string; fileName?: string }
+    options: { filePath: string; caption?: string; fileName?: string; quoted?: proto.IWebMessageInfo }
   ): Promise<string> {
     if (!this.socket) {
       throw new Error("Cannot send file: WhatsApp socket is not connected");
@@ -601,7 +611,39 @@ export class WhatsAppLink {
       };
     }
 
-    await this.socket.sendMessage(chatJid, payload, { messageId });
+    const sendOpts: any = { messageId };
+    if (options.quoted) {
+      sendOpts.quoted = options.quoted;
+    }
+
+    await this.socket.sendMessage(chatJid, payload, sendOpts);
+    return messageId;
+  }
+
+  async sendReaction(chatJid: string, targetKey: proto.IMessageKey, emoji: string): Promise<string> {
+    if (!this.socket) {
+      throw new Error("Cannot send reaction: WhatsApp socket is not connected");
+    }
+
+    const messageId = generateMessageIDV2(this.socket.user?.id);
+    this.echoTracker.track(messageId);
+
+    const normalizedKey: proto.IMessageKey = {
+      ...targetKey,
+      remoteJid: targetKey.remoteJid || chatJid,
+    };
+
+    await this.socket.sendMessage(
+      chatJid,
+      {
+        react: {
+          text: emoji,
+          key: normalizedKey,
+        },
+      },
+      { messageId }
+    );
+
     return messageId;
   }
 

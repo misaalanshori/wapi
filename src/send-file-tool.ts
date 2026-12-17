@@ -1,4 +1,5 @@
 import { Type } from "@sinclair/typebox";
+import type { proto } from "@whiskeysockets/baileys";
 import path from "path";
 import fs from "fs/promises";
 
@@ -6,6 +7,7 @@ export interface SendFilePayload {
   filePath: string;
   caption?: string;
   fileName?: string;
+  quoted?: proto.IWebMessageInfo;
 }
 
 export interface SendFileSender {
@@ -15,7 +17,8 @@ export interface SendFileSender {
 export function registerSendFileTool(
   chatJid: string,
   sessionDir: string,
-  sender: SendFileSender
+  sender: SendFileSender,
+  resolveQuotedMessage?: (messageId: string) => proto.IWebMessageInfo | null
 ) {
   return (pi: any) => {
     pi.registerTool({
@@ -36,8 +39,17 @@ export function registerSendFileTool(
             description: "Optional custom file name for document attachments (e.g. 'summary.pdf')",
           })
         ),
+        replyToMessageId: Type.Optional(
+          Type.String({
+            description:
+              "Optional WhatsApp message ID (e.g. from msg:<id> or chat_history) to swipe-reply/quote in WhatsApp.",
+          })
+        ),
       }),
-      execute: async (_toolCallId: string, params: { filePath: string; caption?: string; fileName?: string }) => {
+      execute: async (
+        _toolCallId: string,
+        params: { filePath: string; caption?: string; fileName?: string; replyToMessageId?: string }
+      ) => {
         try {
           const resolvedPath = path.isAbsolute(params.filePath)
             ? params.filePath
@@ -52,11 +64,34 @@ export function registerSendFileTool(
             };
           }
 
-          const messageId = await sender.sendFile(chatJid, {
+          let quoted: proto.IWebMessageInfo | undefined;
+          const replyId = params.replyToMessageId?.trim();
+          if (replyId) {
+            const resolved = resolveQuotedMessage?.(replyId) ?? null;
+            if (!resolved) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `Message ID "${replyId}" was not found in this chat.`,
+                  },
+                ],
+              };
+            }
+            quoted = resolved;
+          }
+
+          const payload: SendFilePayload = {
             filePath: resolvedPath,
             caption: params.caption,
             fileName: params.fileName,
-          });
+          };
+          if (quoted) {
+            payload.quoted = quoted;
+          }
+
+          const messageId = await sender.sendFile(chatJid, payload);
 
           return {
             content: [

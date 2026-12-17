@@ -71,4 +71,40 @@ describe("registerSendFileTool", () => {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("File not found");
   });
+
+  it("passes quoted message when replyToMessageId resolves and errors when unknown", async () => {
+    const quotedObj = {
+      key: { remoteJid: "chat-1@s.whatsapp.net", id: "m-quote-file", fromMe: false },
+      message: { conversation: "Send me the chart" },
+    };
+    const factory = registerSendFileTool(
+      "chat-1@s.whatsapp.net",
+      tmpDir,
+      mockWaLink,
+      (id) => (id === "m-quote-file" ? quotedObj : null)
+    );
+    factory(mockPi);
+
+    const testFilePath = path.join(tmpDir, "chart.png");
+    await fs.writeFile(testFilePath, "png-bytes");
+
+    const missing = await registeredTool.execute("call-bad-quote", {
+      filePath: "chart.png",
+      replyToMessageId: "missing-id",
+    });
+    expect(missing.isError).toBe(true);
+    expect(mockWaLink.sendFile).not.toHaveBeenCalled();
+
+    const ok = await registeredTool.execute("call-good-quote", {
+      filePath: "chart.png",
+      replyToMessageId: "m-quote-file",
+    });
+    expect(ok.isError).toBeUndefined();
+    expect(mockWaLink.sendFile).toHaveBeenCalledWith("chat-1@s.whatsapp.net", {
+      filePath: testFilePath,
+      caption: undefined,
+      fileName: undefined,
+      quoted: quotedObj,
+    });
+  });
 });

@@ -5,7 +5,7 @@ import { formatSkillsForPrompt, loadSkillsFromDir } from "@earendil-works/pi-cod
 describe("bundled WAPI agent skills", () => {
   const skillsDir = path.resolve("pi-agent-home/skills");
 
-  it("loads all 6 WAPI tool skills with zero diagnostics and valid Agent Skills metadata", () => {
+  it("loads all WAPI tool skills with zero diagnostics and valid Agent Skills metadata", () => {
     const { skills, diagnostics } = loadSkillsFromDir({
       dir: skillsDir,
       source: "user",
@@ -17,6 +17,7 @@ describe("bundled WAPI agent skills", () => {
     expect(names).toEqual([
       "chat-history",
       "hooks",
+      "react",
       "schedule",
       "send-file",
       "send-message",
@@ -26,6 +27,7 @@ describe("bundled WAPI agent skills", () => {
     const expectedTools: Record<string, string> = {
       "sqlite-storage": "sqlite_storage",
       hooks: "hook",
+      react: "react",
       schedule: "schedule",
       "chat-history": "chat_history",
       "send-message": "send_message",

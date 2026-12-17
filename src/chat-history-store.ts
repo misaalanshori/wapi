@@ -349,6 +349,14 @@ export class ChatHistoryStore {
     return effectiveOrder === "desc" ? mapped.reverse() : mapped;
   }
 
+  getMessageById(chatJid: string, messageId: string): StoredChatMessage | null {
+    const row = this.db
+      .prepare(`SELECT * FROM chat_messages WHERE chat_jid = ? AND message_id = ? LIMIT 1`)
+      .get(chatJid, messageId) as any;
+
+    return row ? this.mapRow(row) : null;
+  }
+
   aroundMessage(options: AroundMessageOptions): StoredChatMessage[] | null {
     const target = this.db
       .prepare(`SELECT * FROM chat_messages WHERE chat_jid = ? AND message_id = ? LIMIT 1`)

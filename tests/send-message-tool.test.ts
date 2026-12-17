@@ -164,4 +164,43 @@ describe("registerSendMessageTool", () => {
     expect(result.content[0].text).toContain("Socket closed");
     expect(onSent).not.toHaveBeenCalled();
   });
+
+  it("passes quoted message only on chunk 1 when replyToMessageId is provided, and errors on missing ID", async () => {
+    mockSender.sendMessage
+      .mockResolvedValueOnce("q-chunk-1")
+      .mockResolvedValueOnce("q-chunk-2");
+    const quotedObj = {
+      key: { remoteJid: "chat-1@g.us", id: "orig-1", fromMe: false },
+      message: { conversation: "Original question" },
+    };
+
+    const factory = registerSendMessageTool(
+      "chat-1@g.us",
+      mockSender,
+      () => true,
+      undefined,
+      (id) => (id === "orig-1" ? quotedObj : null)
+    );
+    factory(mockPi);
+
+    const missingRes = await registeredTool.execute("call-missing", {
+      text: "Hello",
+      replyToMessageId: "unknown-id",
+    });
+    expect(missingRes.isError).toBe(true);
+    expect(missingRes.content[0].text).toContain('Message ID "unknown-id" was not found');
+    expect(mockSender.sendMessage).not.toHaveBeenCalled();
+
+    const longText = `${"X".repeat(2500)}\n\n${"Y".repeat(2500)}`;
+    const okRes = await registeredTool.execute("call-quoted", {
+      text: longText,
+      replyToMessageId: "orig-1",
+    });
+    expect(okRes.isError).toBeUndefined();
+    expect(mockSender.sendMessage).toHaveBeenCalledTimes(2);
+    expect(mockSender.sendMessage).toHaveBeenNthCalledWith(1, "chat-1@g.us", "X".repeat(2500), {
+      quoted: quotedObj,
+    });
+    expect(mockSender.sendMessage).toHaveBeenNthCalledWith(2, "chat-1@g.us", "Y".repeat(2500));
+  });
 });

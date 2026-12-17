@@ -258,6 +258,7 @@ export interface UserPromptAttributionParams {
   senderLid?: string;
   isGroup: boolean;
   groupSubject?: string;
+  messageId?: string;
   quoted?: QuotedMessageInfo;
   ambientContext?: string;
 }
@@ -291,5 +292,6 @@ export function formatUserPromptWithAttribution(params: UserPromptAttributionPar
     prefix += `[Replying to ${quotedAuthor}: ${quotedSnippet}]\n`;
   }
 
-  return `${prefix}[From: ${identity}${groupPart}]: ${params.text}`;
+  const msgIdTag = params.messageId?.trim() ? ` | msg:${params.messageId.trim()}` : "";
+  return `${prefix}[From: ${identity}${groupPart}${msgIdTag}]: ${params.text}`;
 }
