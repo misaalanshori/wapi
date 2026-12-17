@@ -26,7 +26,7 @@ export function registerSendFileTool(
       name: "send_file",
       label: "Send File to WhatsApp",
       description:
-        "Send a local file, image, document (PDF, CSV, TXT, etc.), or audio back to the active WhatsApp chat.",
+        "Send a local file, image, video, document (PDF, CSV, TXT, etc.), or audio back to the active WhatsApp chat.",
       parameters: Type.Object({
         filePath: Type.String({
           description:
@@ -68,12 +68,32 @@ export function registerSendFileTool(
             ? params.filePath
             : path.resolve(sessionDir, params.filePath);
 
+          let stat;
           try {
-            await fs.access(resolvedPath);
+            stat = await fs.stat(resolvedPath);
           } catch {
             return {
               isError: true,
               content: [{ type: "text", text: `File not found on disk at: ${resolvedPath}` }],
+            };
+          }
+
+          if (!stat.isFile()) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: `Path is not a regular file: ${resolvedPath}` }],
+            };
+          }
+
+          if (stat.size === 0) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: `File is empty (0 bytes) and cannot be sent: ${resolvedPath}`,
+                },
+              ],
             };
           }
 

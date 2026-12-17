@@ -19,6 +19,11 @@ describe("Send File Tool Regression Suite", () => {
 
   it("detects mime types for common file extensions correctly", () => {
     expect(detectMimeType("document.pdf")).toBe("application/pdf");
+    expect(detectMimeType("deck.pptx")).toBe(
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    );
+    expect(detectMimeType("notes.md")).toBe("text/markdown");
+    expect(detectMimeType("clip.mp4")).toBe("video/mp4");
     expect(detectMimeType("photo.png")).toBe("image/png");
     expect(detectMimeType("photo.jpg")).toBe("image/jpeg");
     expect(detectMimeType("sticker.webp")).toBe("image/webp");
@@ -79,5 +84,28 @@ describe("Send File Tool Regression Suite", () => {
 
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("File not found on disk");
+  });
+
+  it("rejects directories and 0-byte empty files instead of attempting WhatsApp upload", async () => {
+    let registeredTool: any;
+    const mockSender = { sendFile: vi.fn() };
+    registerSendFileTool("chat-123@g.us", tmpDir, mockSender)({
+      registerTool: (tool: any) => {
+        registeredTool = tool;
+      },
+    });
+
+    const subDir = path.join(tmpDir, "nested-dir");
+    await fs.mkdir(subDir, { recursive: true });
+    const dirRes = await registeredTool.execute("call-dir", { filePath: "nested-dir" });
+    expect(dirRes.isError).toBe(true);
+    expect(dirRes.content[0].text).toContain("not a regular file");
+
+    const emptyFile = path.join(tmpDir, "empty.pdf");
+    await fs.writeFile(emptyFile, Buffer.alloc(0));
+    const emptyRes = await registeredTool.execute("call-empty", { filePath: "empty.pdf" });
+    expect(emptyRes.isError).toBe(true);
+    expect(emptyRes.content[0].text).toContain("0 bytes");
+    expect(mockSender.sendFile).not.toHaveBeenCalled();
   });
 });

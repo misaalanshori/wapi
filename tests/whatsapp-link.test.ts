@@ -712,6 +712,39 @@ describe("WhatsAppLink message handling", () => {
     expect(echoTracker.isSelfEcho(pttId)).toBe(true);
   });
 
+  it("sends video files via sendFile with native video payload", async () => {
+    const link = new WhatsAppLink({
+      authDir: "./test-auth",
+      echoTracker,
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+    });
+    link.attachSocketEvents(mockSocket);
+
+    const tmpFile = "./test-auth-temp-vid.mp4";
+    await import("fs/promises").then((fs) => fs.writeFile(tmpFile, "mp4-bytes"));
+
+    try {
+      const msgId = await link.sendFile("chat-1@s.whatsapp.net", {
+        filePath: tmpFile,
+        caption: "Demo recording",
+      });
+
+      expect(mockSocket.sendMessage).toHaveBeenCalledWith(
+        "chat-1@s.whatsapp.net",
+        expect.objectContaining({
+          video: expect.any(Buffer),
+          mimetype: "video/mp4",
+          caption: "Demo recording",
+        }),
+        { messageId: msgId }
+      );
+      expect(echoTracker.isSelfEcho(msgId)).toBe(true);
+    } finally {
+      await import("fs/promises").then((fs) => fs.unlink(tmpFile).catch(() => {}));
+    }
+  });
+
   it("fetches normalized group metadata and registers participants in getGroupInfo", async () => {
     mockSocket.groupMetadata = vi.fn().mockResolvedValue({
       id: "group-meta@g.us",

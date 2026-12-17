@@ -138,6 +138,12 @@ export function detectMimeType(filePath: string): string {
       return "image/webp";
     case ".gif":
       return "image/gif";
+    case ".mp4":
+      return "video/mp4";
+    case ".mov":
+      return "video/quicktime";
+    case ".webm":
+      return "video/webm";
     case ".pdf":
       return "application/pdf";
     case ".csv":
@@ -145,22 +151,36 @@ export function detectMimeType(filePath: string): string {
     case ".txt":
     case ".log":
       return "text/plain";
+    case ".md":
+      return "text/markdown";
+    case ".html":
+    case ".htm":
+      return "text/html";
+    case ".xml":
+      return "application/xml";
     case ".json":
       return "application/json";
     case ".mp3":
       return "audio/mpeg";
     case ".ogg":
+    case ".opus":
       return "audio/ogg";
     case ".wav":
       return "audio/wav";
     case ".m4a":
       return "audio/mp4";
+    case ".aac":
+      return "audio/aac";
+    case ".flac":
+      return "audio/flac";
     case ".zip":
       return "application/zip";
     case ".docx":
       return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
     case ".xlsx":
       return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    case ".pptx":
+      return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
     default:
       return "application/octet-stream";
   }
@@ -766,6 +786,13 @@ export class WhatsAppLink {
     if (mimeType.startsWith("image/")) {
       payload = {
         image: buffer,
+        mimetype: mimeType,
+        caption: options.caption,
+        mentions,
+      };
+    } else if (mimeType.startsWith("video/")) {
+      payload = {
+        video: buffer,
         mimetype: mimeType,
         caption: options.caption,
         mentions,
