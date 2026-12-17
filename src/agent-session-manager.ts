@@ -16,6 +16,7 @@ import { registerSendMessageTool, type SendMessageSender } from "./send-message-
 import { registerSendPollTool, type SendPollSender } from "./send-poll-tool.js";
 import { registerReactTool, type ReactSender } from "./react-tool.js";
 import { registerChatHistoryTool, type ChatHistoryFetcher } from "./chat-history-tool.js";
+import { registerPollResultsTool } from "./poll-results-tool.js";
 import type { ChatHistoryStore } from "./chat-history-store.js";
 import type { SchedulerEngine } from "./scheduler-engine.js";
 import type { HookEngine } from "./hook-engine.js";
@@ -115,7 +116,7 @@ export function buildDefaultPreamble(
     `To react with an emoji on a specific WhatsApp message without adding chat clutter (using its msg:<id> or chat_history ID), use the 'react' tool.`
   );
   lines.push(
-    `To create a native WhatsApp poll (for group votes or scheduling options), use the 'send_poll' tool.`
+    `To create a native WhatsApp poll (for group votes or scheduling options), use the 'send_poll' tool, and use 'poll_results' to inspect live vote tallies and voters.`
   );
   lines.push(
     `To look up past messages in this WhatsApp chat by keyword, time range, or surrounding context, use the 'chat_history' tool.`
@@ -488,7 +489,8 @@ export class AgentSessionManager {
 
       if (this.chatHistoryStore) {
         defaultFactories.push(
-          registerChatHistoryTool(chatJid, this.chatHistoryStore, this.tz, this.chatHistoryFetcher)
+          registerChatHistoryTool(chatJid, this.chatHistoryStore, this.tz, this.chatHistoryFetcher),
+          registerPollResultsTool(chatJid, this.chatHistoryStore, this.tz)
         );
       }
 
@@ -569,7 +571,7 @@ export class AgentSessionManager {
           "send_message",
           "send_poll",
           "react",
-          ...(this.chatHistoryStore ? ["chat_history"] : []),
+          ...(this.chatHistoryStore ? ["chat_history", "poll_results"] : []),
         ],
         sessionManager,
       });
@@ -816,6 +818,8 @@ export class AgentSessionManager {
                 } else if (tc.name === "send_poll" && tc.arguments?.question) {
                   const q = String(tc.arguments.question).trim();
                   argPreview = `: "${q.slice(0, 35)}${q.length > 35 ? "..." : ""}"`;
+                } else if (tc.name === "poll_results") {
+                  argPreview = tc.arguments?.pollMessageId ? `: ${tc.arguments.pollMessageId}` : ": recent";
                 }
                 progressSteps.push(`• 🛠 \`${tc.name}\`${argPreview}`);
               }

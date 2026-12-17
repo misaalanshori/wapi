@@ -115,7 +115,12 @@ export function parseTimeBoundMs(raw: string, tz: string, boundary: "after" | "b
   return fallback;
 }
 
-function formatMessageLine(msg: StoredChatMessage, tz: string, fullText = false): string {
+function formatMessageLine(
+  msg: StoredChatMessage,
+  tz: string,
+  fullText = false,
+  store?: ChatHistoryStore
+): string {
   const timeStr = formatTimestampInTz(msg.timestampMs, tz);
 
   let author = msg.senderName?.trim() || (msg.fromMe ? "Assistant/Me" : "");
@@ -141,9 +146,18 @@ function formatMessageLine(msg: StoredChatMessage, tz: string, fullText = false)
     body = body.slice(0, MAX_LINE_TEXT_CHARS - 3) + "...";
   }
 
+  let pollPart = "";
+  if (msg.kind === "poll" && store && !msg.isDeleted) {
+    const tally = store.getPollResults(msg.chatJid, msg.messageId);
+    if (tally) {
+      const optSummary = tally.options.map((o) => `${o.name}: ${o.count}`).join(", ");
+      pollPart = ` [Votes (${tally.totalVoters}): ${optSummary}]`;
+    }
+  }
+
   const editedPart = msg.editedAtMs && !msg.isDeleted ? " (edited)" : "";
   const mediaPart = msg.mediaPath ? ` [file: ${msg.mediaPath}]` : "";
-  return `- [${timeStr} | id:${msg.messageId}] ${author}${replyPart}: ${body}${editedPart}${mediaPart}`;
+  return `- [${timeStr} | id:${msg.messageId}] ${author}${replyPart}: ${body}${pollPart}${editedPart}${mediaPart}`;
 }
 
 function formatResultsResponse(
@@ -180,7 +194,7 @@ function formatResultsResponse(
   let truncated = false;
 
   for (const msg of messages) {
-    const line = formatMessageLine(msg, tz, fullText);
+    const line = formatMessageLine(msg, tz, fullText, store);
     if (charCount + line.length + 1 > MAX_OUTPUT_CHARS) {
       truncated = true;
       break;

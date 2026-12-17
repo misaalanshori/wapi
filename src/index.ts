@@ -647,10 +647,21 @@ export async function main() {
       logger.debug({ chatJid }, "Invalidated group metadata cache on group update");
     },
     onHistoryMessages: (messages) => {
-      chatHistoryStore.ingestRawMessages(messages);
+      chatHistoryStore.ingestRawMessages(messages, waLink.getBotJids());
     },
     onMessageUpdates: (updates) => {
       applyWhatsAppMessageUpdates(updates, chatHistoryStore);
+    },
+    onPollCreated: (poll) => {
+      chatHistoryStore.recordPollMetadata({
+        chatJid: poll.chatJid,
+        pollMessageId: poll.messageId,
+        creatorJid: poll.creatorJid,
+        question: poll.question,
+        options: poll.options,
+        selectableCount: poll.selectableCount,
+        encKey: poll.messageSecret,
+      });
     },
     onMessage: (msg, sock) => inboundHandler(msg, sock),
     qrHttpPort: config.qrHttpPort,

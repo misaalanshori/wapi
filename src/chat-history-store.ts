@@ -1,6 +1,7 @@
+import crypto from "crypto";
 import Database from "better-sqlite3";
-import { proto } from "@whiskeysockets/baileys";
-import { extractMessageInfo, extractMessageText } from "./message-extractor.js";
+import { decryptPollVote, jidNormalizedUser, proto } from "@whiskeysockets/baileys";
+import { extractMessageInfo, extractMessageText, unwrapMessageContent } from "./message-extractor.js";
 
 export interface StoredChatMessage {
   rowid: number;
@@ -52,6 +53,22 @@ export interface AroundMessageOptions {
   messageId: string;
   beforeCount?: number;
   afterCount?: number;
+}
+
+export interface PollOptionTally {
+  name: string;
+  count: number;
+  voters: string[];
+}
+
+export interface PollResultsSummary {
+  pollMessageId: string;
+  chatJid: string;
+  question: string;
+  selectableCount: number;
+  createdAtMs: number;
+  totalVoters: number;
+  options: PollOptionTally[];
 }
 
 /**
@@ -211,6 +228,28 @@ export class ChatHistoryStore {
         INSERT INTO chat_messages_fts(rowid, text, sender_name, quoted_text)
         VALUES (new.rowid, new.text, COALESCE(new.sender_name, ''), COALESCE(new.quoted_text, ''));
       END;
+
+      CREATE TABLE IF NOT EXISTS poll_metadata (
+        chat_jid         TEXT NOT NULL,
+        poll_message_id  TEXT NOT NULL,
+        creator_jid      TEXT NOT NULL,
+        question         TEXT NOT NULL,
+        options_json     TEXT NOT NULL,
+        selectable_count INTEGER NOT NULL DEFAULT 1,
+        enc_key_b64      TEXT,
+        created_at_ms    INTEGER NOT NULL,
+        PRIMARY KEY (chat_jid, poll_message_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS poll_votes (
+        chat_jid              TEXT NOT NULL,
+        poll_message_id       TEXT NOT NULL,
+        voter_jid             TEXT NOT NULL,
+        voter_name            TEXT,
+        selected_options_json TEXT NOT NULL,
+        updated_at_ms         INTEGER NOT NULL,
+        PRIMARY KEY (chat_jid, poll_message_id, voter_jid)
+      );
     `);
 
     const cols = this.db.prepare("PRAGMA table_info(chat_messages)").all() as { name: string }[];
@@ -225,7 +264,7 @@ export class ChatHistoryStore {
     }
   }
 
-  ingestRawMessages(rawMessages: proto.IWebMessageInfo[]): number {
+  ingestRawMessages(rawMessages: proto.IWebMessageInfo[], meJids: string[] = []): number {
     if (!Array.isArray(rawMessages) || rawMessages.length === 0) return 0;
 
     let ingested = 0;
@@ -249,6 +288,12 @@ export class ChatHistoryStore {
             }
             continue;
           }
+        }
+
+        const unwrapped = unwrapMessageContent(raw.message);
+        if (unwrapped?.pollUpdateMessage) {
+          this.processPollUpdateMessage(raw, meJids);
+          continue;
         }
 
         const extracted = extractMessageInfo(raw);
@@ -297,6 +342,29 @@ export class ChatHistoryStore {
           JSON.stringify(rawKey)
         );
         ingested++;
+
+        const pollCreation =
+          unwrapped?.pollCreationMessage ??
+          unwrapped?.pollCreationMessageV2 ??
+          unwrapped?.pollCreationMessageV3 ??
+          unwrapped?.pollCreationMessageV5;
+        if (extracted.kind === "poll" && pollCreation) {
+          const opts = Array.isArray(pollCreation.options)
+            ? pollCreation.options.map((o) => o?.optionName?.trim()).filter((x): x is string => Boolean(x))
+            : [];
+          const encKey = raw.message?.messageContextInfo?.messageSecret ?? pollCreation.encKey ?? null;
+          const creatorRaw = extracted.fromMe && meJids[0] ? meJids[0] : extracted.senderJid;
+          this.recordPollMetadata({
+            chatJid: extracted.chatJid,
+            pollMessageId: extracted.messageId,
+            creatorJid: creatorRaw,
+            question: pollCreation.name?.trim() || "Untitled",
+            options: opts,
+            selectableCount: pollCreation.selectableOptionsCount ?? 1,
+            encKey,
+            createdAtMs: timestampMs,
+          });
+        }
       }
     });
 
@@ -420,6 +488,270 @@ export class ChatHistoryStore {
     if (!chatJid || !messageId) return false;
     const info = this.revokeMessageStmt.run(chatJid, messageId);
     return info.changes > 0;
+  }
+
+  recordPollMetadata(params: {
+    chatJid: string;
+    pollMessageId: string;
+    creatorJid: string;
+    question: string;
+    options: string[];
+    selectableCount?: number;
+    encKey?: Uint8Array | Buffer | null;
+    createdAtMs?: number;
+  }): void {
+    const encKeyB64 = params.encKey ? Buffer.from(params.encKey).toString("base64") : null;
+    const normalizedCreator = params.creatorJid ? jidNormalizedUser(params.creatorJid) : "";
+    this.db
+      .prepare(
+        `INSERT INTO poll_metadata (
+          chat_jid, poll_message_id, creator_jid, question, options_json,
+          selectable_count, enc_key_b64, created_at_ms
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(chat_jid, poll_message_id) DO UPDATE SET
+          creator_jid = CASE WHEN excluded.creator_jid != '' THEN excluded.creator_jid ELSE poll_metadata.creator_jid END,
+          question = excluded.question,
+          options_json = excluded.options_json,
+          selectable_count = excluded.selectable_count,
+          enc_key_b64 = COALESCE(excluded.enc_key_b64, poll_metadata.enc_key_b64)`
+      )
+      .run(
+        params.chatJid,
+        params.pollMessageId,
+        normalizedCreator,
+        params.question,
+        JSON.stringify(params.options),
+        params.selectableCount ?? 1,
+        encKeyB64,
+        params.createdAtMs ?? Date.now()
+      );
+  }
+
+  recordPollVote(params: {
+    chatJid: string;
+    pollMessageId: string;
+    voterJid: string;
+    voterName?: string | null;
+    selectedOptions: string[];
+    updatedAtMs?: number;
+  }): void {
+    const normalizedVoter = jidNormalizedUser(params.voterJid);
+    const updatedAtMs = params.updatedAtMs ?? Date.now();
+    if (params.selectedOptions.length === 0) {
+      this.db
+        .prepare(
+          `DELETE FROM poll_votes WHERE chat_jid = ? AND poll_message_id = ? AND voter_jid = ?`
+        )
+        .run(params.chatJid, params.pollMessageId, normalizedVoter);
+      return;
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO poll_votes (
+          chat_jid, poll_message_id, voter_jid, voter_name, selected_options_json, updated_at_ms
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(chat_jid, poll_message_id, voter_jid) DO UPDATE SET
+          voter_name = COALESCE(excluded.voter_name, poll_votes.voter_name),
+          selected_options_json = excluded.selected_options_json,
+          updated_at_ms = CASE
+            WHEN excluded.updated_at_ms >= poll_votes.updated_at_ms THEN excluded.updated_at_ms
+            ELSE poll_votes.updated_at_ms
+          END`
+      )
+      .run(
+        params.chatJid,
+        params.pollMessageId,
+        normalizedVoter,
+        params.voterName ?? null,
+        JSON.stringify(params.selectedOptions),
+        updatedAtMs
+      );
+  }
+
+  processPollUpdateMessage(rawMsg: proto.IWebMessageInfo, meJids: string[] = []): boolean {
+    const unwrapped = unwrapMessageContent(rawMsg.message);
+    const pollUpdate = unwrapped?.pollUpdateMessage;
+    const creationKey = pollUpdate?.pollCreationMessageKey;
+    const encVote = pollUpdate?.vote;
+    const chatJid = creationKey?.remoteJid || rawMsg.key?.remoteJid;
+    const pollMsgId = creationKey?.id;
+
+    if (!pollUpdate || !creationKey || !encVote?.encPayload || !encVote?.encIv || !chatJid || !pollMsgId) {
+      return false;
+    }
+
+    const metaRow = this.db
+      .prepare(`SELECT * FROM poll_metadata WHERE chat_jid = ? AND poll_message_id = ? LIMIT 1`)
+      .get(chatJid, pollMsgId) as any;
+    if (!metaRow || !metaRow.enc_key_b64) {
+      return false;
+    }
+
+    const pollEncKey = Buffer.from(metaRow.enc_key_b64, "base64");
+    const normMeJids = Array.from(new Set(meJids.filter(Boolean).map((j) => jidNormalizedUser(j))));
+
+    const creatorCandidates = new Set<string>();
+    if (metaRow.creator_jid) creatorCandidates.add(jidNormalizedUser(metaRow.creator_jid));
+    if (creationKey.fromMe) {
+      for (const me of normMeJids) creatorCandidates.add(me);
+    }
+    const keyCreator = creationKey.participant || creationKey.remoteJid;
+    if (keyCreator) creatorCandidates.add(jidNormalizedUser(keyCreator));
+
+    const voterCandidates = new Set<string>();
+    if (rawMsg.key?.fromMe) {
+      for (const me of normMeJids) voterCandidates.add(me);
+    }
+    const rawVoter = rawMsg.key?.participant || rawMsg.key?.remoteJid;
+    if (rawVoter) voterCandidates.add(jidNormalizedUser(rawVoter));
+
+    let decrypted: proto.Message.PollVoteMessage | null = null;
+    let resolvedVoterJid = Array.from(voterCandidates)[0] || "";
+
+    outer: for (const pollCreatorJid of creatorCandidates) {
+      if (!pollCreatorJid) continue;
+      for (const voterJid of voterCandidates) {
+        if (!voterJid) continue;
+        try {
+          decrypted = decryptPollVote(
+            { encPayload: encVote.encPayload, encIv: encVote.encIv },
+            {
+              pollCreatorJid,
+              pollMsgId,
+              pollEncKey,
+              voterJid,
+            }
+          );
+          resolvedVoterJid = voterJid;
+          break outer;
+        } catch {
+          // try next creator/voter identity candidate
+        }
+      }
+    }
+
+    if (!decrypted) {
+      return false;
+    }
+
+    let optionNames: string[] = [];
+    try {
+      optionNames = JSON.parse(metaRow.options_json);
+    } catch {
+      optionNames = [];
+    }
+
+    const hashToOption = new Map<string, string>();
+    for (const opt of optionNames) {
+      const hex = crypto.createHash("sha256").update(Buffer.from(opt, "utf8")).digest("hex");
+      hashToOption.set(hex, opt);
+    }
+
+    const selectedOptions: string[] = [];
+    for (const rawOpt of decrypted.selectedOptions || []) {
+      const hex = Buffer.from(rawOpt).toString("hex");
+      const matched = hashToOption.get(hex);
+      if (matched) selectedOptions.push(matched);
+    }
+
+    const updatedAtMs = pollUpdate.senderTimestampMs
+      ? Number(pollUpdate.senderTimestampMs)
+      : normalizeMessageTimestampMs((rawMsg as any).messageTimestamp);
+
+    this.recordPollVote({
+      chatJid,
+      pollMessageId: pollMsgId,
+      voterJid: resolvedVoterJid,
+      voterName: rawMsg.pushName?.trim() || null,
+      selectedOptions,
+      updatedAtMs,
+    });
+    return true;
+  }
+
+  getPollResults(chatJid: string, pollMessageId: string): PollResultsSummary | null {
+    const meta = this.db
+      .prepare(`SELECT * FROM poll_metadata WHERE chat_jid = ? AND poll_message_id = ? LIMIT 1`)
+      .get(chatJid, pollMessageId) as any;
+    if (!meta) return null;
+    return this.buildPollResultsSummary(meta);
+  }
+
+  listRecentPolls(chatJid: string, limit = 5): PollResultsSummary[] {
+    const safeLimit = Math.max(1, Math.min(limit, 20));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM poll_metadata WHERE chat_jid = ? ORDER BY created_at_ms DESC LIMIT ?`
+      )
+      .all(chatJid, safeLimit) as any[];
+    return rows.map((r) => this.buildPollResultsSummary(r));
+  }
+
+  private buildPollResultsSummary(meta: any): PollResultsSummary {
+    let optionNames: string[] = [];
+    try {
+      optionNames = JSON.parse(meta.options_json);
+    } catch {
+      optionNames = [];
+    }
+
+    const tallyMap = new Map<string, string[]>();
+    for (const name of optionNames) {
+      tallyMap.set(name, []);
+    }
+
+    const voteRows = this.db
+      .prepare(
+        `SELECT voter_jid, voter_name, selected_options_json FROM poll_votes
+         WHERE chat_jid = ? AND poll_message_id = ? ORDER BY updated_at_ms ASC`
+      )
+      .all(meta.chat_jid, meta.poll_message_id) as any[];
+
+    let totalVoters = 0;
+    for (const vr of voteRows) {
+      let chosen: string[] = [];
+      try {
+        chosen = JSON.parse(vr.selected_options_json);
+      } catch {
+        chosen = [];
+      }
+      if (chosen.length === 0) continue;
+      totalVoters++;
+
+      const userPart = String(vr.voter_jid || "").split("@")[0].split(":")[0];
+      const phoneOrLid = String(vr.voter_jid || "").endsWith("@s.whatsapp.net")
+        ? `+${userPart}`
+        : `@${userPart}`;
+      const voterLabel = vr.voter_name ? `${vr.voter_name} (${phoneOrLid})` : phoneOrLid;
+
+      for (const opt of chosen) {
+        const list = tallyMap.get(opt);
+        if (list) {
+          list.push(voterLabel);
+        } else {
+          tallyMap.set(opt, [voterLabel]);
+        }
+      }
+    }
+
+    const options: PollOptionTally[] = Array.from(tallyMap.entries()).map(([name, voters]) => ({
+      name,
+      count: voters.length,
+      voters,
+    }));
+
+    return {
+      pollMessageId: meta.poll_message_id,
+      chatJid: meta.chat_jid,
+      question: meta.question,
+      selectableCount: meta.selectable_count,
+      createdAtMs: meta.created_at_ms,
+      totalVoters,
+      options,
+    };
   }
 
   getMessageById(chatJid: string, messageId: string): StoredChatMessage | null {

@@ -520,7 +520,17 @@ describe("WhatsAppLink message handling", () => {
     );
     expect(echoTracker.isSelfEcho(reactId)).toBe(true);
 
-    const pollId = await link.sendPoll("group-1@g.us", {
+    const onPollCreated = vi.fn();
+    const linkWithPollHook = new WhatsAppLink({
+      authDir: "./test-auth",
+      echoTracker,
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+      onPollCreated,
+    });
+    linkWithPollHook.attachSocketEvents(mockSocket);
+
+    const pollId = await linkWithPollHook.sendPoll("group-1@g.us", {
       question: "Best day?",
       values: ["Sat", "Sun"],
       selectableCount: 1,
@@ -533,9 +543,19 @@ describe("WhatsAppLink message handling", () => {
           name: "Best day?",
           values: ["Sat", "Sun"],
           selectableCount: 1,
+          messageSecret: expect.any(Buffer),
         },
       },
       { messageId: pollId, quoted: quotedMsg }
+    );
+    expect(onPollCreated).toHaveBeenCalledWith(
+      expect.objectContaining({
+        chatJid: "group-1@g.us",
+        messageId: pollId,
+        question: "Best day?",
+        options: ["Sat", "Sun"],
+        selectableCount: 1,
+      })
     );
     expect(echoTracker.isSelfEcho(pollId)).toBe(true);
   });

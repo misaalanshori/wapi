@@ -8,6 +8,7 @@ import makeWASocket, {
   type ConnectionState,
 } from "@whiskeysockets/baileys";
 import type { Logger } from "pino";
+import crypto from "crypto";
 import qrcode from "qrcode-terminal";
 import fs from "fs/promises";
 import path from "path";
@@ -42,6 +43,16 @@ function isUserReadableRawMessage(rawMsg: any): boolean {
   return Object.keys(msgObj).some((k) => !NON_READABLE_MESSAGE_KEYS.has(k));
 }
 
+export interface PollCreatedEvent {
+  chatJid: string;
+  messageId: string;
+  creatorJid: string;
+  question: string;
+  options: string[];
+  selectableCount: number;
+  messageSecret: Uint8Array;
+}
+
 export interface WhatsAppLinkOptions {
   authDir: string;
   echoTracker: EchoTracker;
@@ -49,6 +60,7 @@ export interface WhatsAppLinkOptions {
   onMessage: (msg: ExtractedMessage, sock: WASocket) => Promise<void> | void;
   onHistoryMessages?: (messages: proto.IWebMessageInfo[]) => Promise<void> | void;
   onMessageUpdates?: (updates: any[]) => Promise<void> | void;
+  onPollCreated?: (event: PollCreatedEvent) => void;
   onReady?: () => void;
   onGroupUpdate?: (chatJid: string) => void;
   qrHttpPort?: number;
@@ -121,6 +133,7 @@ export class WhatsAppLink {
   private readonly onMessage: (msg: ExtractedMessage, sock: WASocket) => Promise<void> | void;
   private readonly onHistoryMessages?: (messages: proto.IWebMessageInfo[]) => Promise<void> | void;
   private readonly onMessageUpdates?: (updates: any[]) => Promise<void> | void;
+  private readonly onPollCreated?: (event: PollCreatedEvent) => void;
   private readonly onReady?: () => void;
   private readonly onGroupUpdate?: (chatJid: string) => void;
   private readonly qrHttpPort?: number;
@@ -148,6 +161,7 @@ export class WhatsAppLink {
     this.onMessage = options.onMessage;
     this.onHistoryMessages = options.onHistoryMessages;
     this.onMessageUpdates = options.onMessageUpdates;
+    this.onPollCreated = options.onPollCreated;
     this.onReady = options.onReady;
     this.onGroupUpdate = options.onGroupUpdate;
     this.qrHttpPort = options.qrHttpPort;
@@ -676,6 +690,8 @@ export class WhatsAppLink {
 
     const messageId = generateMessageIDV2(this.socket.user?.id);
     this.echoTracker.track(messageId);
+    const messageSecret = crypto.randomBytes(32);
+    const selectableCount = options.selectableCount ?? 1;
 
     const sendOpts: any = { messageId };
     if (options.quoted) {
@@ -688,11 +704,23 @@ export class WhatsAppLink {
         poll: {
           name: options.question,
           values: options.values,
-          selectableCount: options.selectableCount ?? 1,
+          selectableCount,
+          messageSecret,
         },
       },
       sendOpts
     );
+
+    const creatorJid = this.socket.user?.id ? jidNormalizedUser(this.socket.user.id) : "";
+    this.onPollCreated?.({
+      chatJid,
+      messageId,
+      creatorJid,
+      question: options.question,
+      options: options.values,
+      selectableCount,
+      messageSecret,
+    });
 
     return messageId;
   }

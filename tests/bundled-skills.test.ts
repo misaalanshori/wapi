@@ -17,6 +17,7 @@ describe("bundled WAPI agent skills", () => {
     expect(names).toEqual([
       "chat-history",
       "hooks",
+      "poll-results",
       "react",
       "schedule",
       "send-file",
@@ -28,6 +29,7 @@ describe("bundled WAPI agent skills", () => {
     const expectedTools: Record<string, string> = {
       "sqlite-storage": "sqlite_storage",
       hooks: "hook",
+      "poll-results": "poll_results",
       react: "react",
       schedule: "schedule",
       "chat-history": "chat_history",
