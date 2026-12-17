@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
 import { formatSkillsForPrompt, loadSkillsFromDir } from "@earendil-works/pi-coding-agent";
@@ -5,7 +6,7 @@ import { formatSkillsForPrompt, loadSkillsFromDir } from "@earendil-works/pi-cod
 describe("bundled WAPI agent skills", () => {
   const skillsDir = path.resolve("pi-agent-home/skills");
 
-  it("loads all WAPI tool skills with zero diagnostics and valid Agent Skills metadata", () => {
+  it("loads all 19 WAPI tool and container utility skills with zero diagnostics", () => {
     const { skills, diagnostics } = loadSkillsFromDir({
       dir: skillsDir,
       source: "user",
@@ -15,9 +16,15 @@ describe("bundled WAPI agent skills", () => {
 
     const names = skills.map((s) => s.name).sort();
     expect(names).toEqual([
+      "background-jobs-tmux",
       "chat-history",
+      "data-and-diagrams",
+      "documents-and-office",
+      "files-search-archives",
       "group-info",
       "hooks",
+      "media-audio-video",
+      "network-and-diagnostics",
       "poll-results",
       "react",
       "schedule",
@@ -27,6 +34,7 @@ describe("bundled WAPI agent skills", () => {
       "send-message",
       "send-poll",
       "sqlite-storage",
+      "web-browser-research",
     ]);
 
     const expectedTools: Record<string, string> = {
@@ -44,6 +52,106 @@ describe("bundled WAPI agent skills", () => {
       "send-poll": "send_poll",
     };
 
+    const expectedUtilities: Record<string, string[]> = {
+      "web-browser-research": [
+        "Playwright",
+        "Selenium",
+        "wapi-render",
+        "trafilatura",
+        "beautifulsoup4",
+        "lxml",
+        "cheerio",
+        "httpx",
+        "axios",
+        "httpie",
+        "aria2c",
+        "lynx",
+        "w3m",
+      ],
+      "documents-and-office": [
+        "pdfplumber",
+        "pymupdf",
+        "pdftotext",
+        "pdftoppm",
+        "pdfinfo",
+        "qpdf",
+        "python-docx",
+        "python-pptx",
+        "openpyxl",
+        "pandoc",
+        "wapi-render",
+        "icalendar",
+        "dateparser",
+      ],
+      "media-audio-video": [
+        "wapi-tts",
+        "edge-tts",
+        "espeak-ng",
+        "wapi-transcript",
+        "yt-dlp",
+        "ffmpeg",
+        "ffprobe",
+        "sox",
+        "tesseract",
+        "pytesseract",
+        "imagemagick",
+        "Pillow",
+        "exiftool",
+        "qrencode",
+        "zbarimg",
+      ],
+      "data-and-diagrams": [
+        "duckdb",
+        "pandas",
+        "openpyxl",
+        "sqlite3",
+        "jq",
+        "yq",
+        "pyyaml",
+        "bc",
+        "matplotlib",
+        "graphviz",
+        "dot",
+        "wapi-render",
+        "rich",
+        "tqdm",
+      ],
+      "files-search-archives": [
+        "rg",
+        "fd",
+        "fzf",
+        "tree",
+        "file",
+        "xxd",
+        "hexdump",
+        "unzip",
+        "zip",
+        "7z",
+        "zstd",
+        "brotli",
+        "rsync",
+        "git",
+        "venv",
+        "make",
+        "g++",
+      ],
+      "network-and-diagnostics": [
+        "dig",
+        "nslookup",
+        "whois",
+        "nc",
+        "mtr",
+        "traceroute",
+        "nmap",
+        "httpie",
+        "curl",
+        "wget",
+        "aria2c",
+        "htop",
+      ],
+      "background-jobs-tmux": ["tmux", "wapi-hook", "htop", "venv"],
+    };
+
     for (const skill of skills) {
       expect(path.basename(skill.baseDir)).toBe(skill.name);
       expect(skill.disableModelInvocation).toBe(false);
@@ -51,8 +159,17 @@ describe("bundled WAPI agent skills", () => {
       expect(skill.description.length).toBeLessThanOrEqual(1024);
 
       const toolName = expectedTools[skill.name];
-      expect(toolName).toBeDefined();
-      expect(skill.description).toContain(toolName);
+      if (toolName) {
+        expect(skill.description).toContain(toolName);
+      }
+
+      const utils = expectedUtilities[skill.name];
+      if (utils) {
+        const content = fs.readFileSync(skill.filePath, "utf8");
+        for (const utilToken of utils) {
+          expect(content).toContain(utilToken);
+        }
+      }
     }
 
     const promptXml = formatSkillsForPrompt(skills);
