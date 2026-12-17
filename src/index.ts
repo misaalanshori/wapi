@@ -417,7 +417,10 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
             ?.map((p: any) => p.id.split("@")[0].split(":")[0])
             ?.map((pn: string) => `+${pn}`);
           if (Array.isArray(meta.participants)) {
-            waLink.registerParticipants(msg.chatJid, meta.participants.map((p: any) => p.id));
+            const participantIds = meta.participants
+              .flatMap((p: any) => [p?.id, p?.lid, p?.phoneNumber])
+              .filter((v: any): v is string => typeof v === "string" && v.length > 0);
+            waLink.registerParticipants(msg.chatJid, participantIds);
           }
           groupMetadataCache.set(msg.chatJid, {
             count: participantCount,
@@ -449,7 +452,16 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
       });
 
     if (!addressed) {
-      if (isGroup && registry.findActiveByChatJid(msg.chatJid) && msg.text) {
+      const ambientText =
+        msg.text.trim() ||
+        (msg.kind === "image"
+          ? "[Image]"
+          : msg.kind === "video"
+          ? "[Video]"
+          : msg.kind === "audio"
+          ? "[Voice note / Audio]"
+          : "");
+      if (isGroup && registry.findActiveByChatJid(msg.chatJid) && ambientText) {
         let replyTo: { author?: string; text?: string } | undefined;
         if (msg.quoted) {
           replyTo = {
@@ -461,7 +473,7 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
           senderName: msg.senderName,
           senderPhone: msg.senderPhone,
           senderLid: msg.senderLid,
-          text: msg.text,
+          text: ambientText,
           replyTo,
         });
       }
