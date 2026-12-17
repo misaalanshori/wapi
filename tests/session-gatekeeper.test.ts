@@ -35,6 +35,15 @@ describe("SessionGatekeeper", () => {
       expect(decision.type).toBe("drop");
     });
 
+    it("silently drops /help", async () => {
+      const decision = await gatekeeper.handleMessage({
+        chatJid,
+        senderJid: "user@s.whatsapp.net",
+        text: "/help",
+      });
+      expect(decision.type).toBe("drop");
+    });
+
     it("silently drops /init-session with wrong secret", async () => {
       const decision = await gatekeeper.handleMessage({
         chatJid,
@@ -223,6 +232,65 @@ describe("SessionGatekeeper", () => {
       expect(decision.type).toBe("reply");
       if (decision.type === "reply") {
         expect(decision.text).toContain("Please provide steering instructions");
+      }
+    });
+
+    it("returns formatted command reference when receiving /help without leaking secret", async () => {
+      const decision = await gatekeeper.handleMessage({
+        chatJid,
+        senderJid: "user@s.whatsapp.net",
+        text: "/help",
+      });
+
+      expect(decision.type).toBe("reply");
+      if (decision.type === "reply") {
+        expect(decision.sessionId).toBe(sessionId);
+        expect(decision.text).toContain("/help");
+        expect(decision.text).toContain("/init-session <secret> [uuid]");
+        expect(decision.text).toContain("/deinit-session");
+        expect(decision.text).toContain("/session");
+        expect(decision.text).toContain("/steer <instructions>");
+        expect(decision.text).toContain("/ollama");
+        expect(decision.text).toContain("/ollama status");
+        expect(decision.text).toContain("/ollama models");
+        expect(decision.text).toContain("/ollama info");
+        expect(decision.text).not.toContain(SECRET);
+      }
+    });
+
+    it("handles /help with case variations, surrounding whitespace, and group @mention prefix", async () => {
+      const whitespaceDecision = await gatekeeper.handleMessage({
+        chatJid,
+        senderJid: "user@s.whatsapp.net",
+        text: "  /HELP  ",
+      });
+      expect(whitespaceDecision.type).toBe("reply");
+      if (whitespaceDecision.type === "reply") {
+        expect(whitespaceDecision.text).toContain("*Available WAPI Commands*");
+      }
+
+      const mentionDecision = await gatekeeper.handleMessage({
+        chatJid,
+        senderJid: "user@s.whatsapp.net",
+        text: "@bot /help",
+      });
+      expect(mentionDecision.type).toBe("reply");
+      if (mentionDecision.type === "reply") {
+        expect(mentionDecision.text).toContain("*Available WAPI Commands*");
+      }
+    });
+
+    it("forwards /help with trailing words as a normal prompt instead of swallowing it", async () => {
+      const decision = await gatekeeper.handleMessage({
+        chatJid,
+        senderJid: "user@s.whatsapp.net",
+        text: "/help me fix this",
+      });
+
+      expect(decision.type).toBe("forward");
+      if (decision.type === "forward") {
+        expect(decision.sessionId).toBe(sessionId);
+        expect(decision.text).toBe("/help me fix this");
       }
     });
 

@@ -25,6 +25,28 @@ export interface SessionGatekeeperOptions {
   onOllamaCommand?: (command: string, chatJid: string) => Promise<string> | string;
 }
 
+/**
+ * Formats the WhatsApp command reference shown by `/help` in active sessions.
+ */
+export function formatHelpMessage(): string {
+  return [
+    "*Available WAPI Commands*",
+    "",
+    "• `/help` — Show this command reference and usage guide.",
+    "• `/init-session <secret> [uuid]` — Start a new session in an uninitialized chat, or resume/move an existing session by UUID (requires `<secret>`). In an active chat, shows your current session ID.",
+    "• `/deinit-session` — Pause the active session in this chat (stops scheduled tasks and hooks from firing here, and prints the session ID to resume later without losing files or memory).",
+    "• `/session` — Show current session diagnostics: session ID, active/fallback model, token/cache/cost usage, active schedules, and active hooks.",
+    "• `/steer <instructions>` — Redirect or interrupt an in-progress assistant turn mid-flight (e.g. `/steer stop searching and summarize what you have`).",
+    "• `/ollama [status | models | info <model>]` — Manage/inspect Ollama providers (aliases: `/ollama-status`, `/ollama-models`, `/ollama-info <model>`):",
+    "  - `/ollama` or `/ollama status` — Check local and cloud Ollama connection status.",
+    "  - `/ollama models` — List available local and cloud Ollama models.",
+    "  - `/ollama info <model>` — Show model family, parameter size, context window, vision, and reasoning capabilities.",
+    "",
+    "*Tips*",
+    "• In groups with 3+ participants, `@mention` the bot or swipe-reply to one of its messages to run commands or chat (e.g. `@bot /help`).",
+  ].join("\n");
+}
+
 export class SessionGatekeeper {
   private readonly secretWord: string;
   private readonly registry: SessionRegistry;
@@ -172,6 +194,14 @@ export class SessionGatekeeper {
       return {
         type: "reply",
         text: `already active. Session ID: ${activeSession.id}`,
+        sessionId: activeSession.id,
+      };
+    }
+
+    if (/^\/help$/i.test(cleanCommand)) {
+      return {
+        type: "reply",
+        text: formatHelpMessage(),
         sessionId: activeSession.id,
       };
     }
