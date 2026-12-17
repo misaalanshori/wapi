@@ -3,9 +3,13 @@ import Database from "better-sqlite3";
 import fs from "fs/promises";
 import os from "os";
 import path from "path";
+import EventEmitter from "node:events";
+import pino from "pino";
 import { AgentSessionManager } from "../../src/agent-session-manager.js";
 import { ChatHistoryStore } from "../../src/chat-history-store.js";
 import { formatUserPromptWithAttribution } from "../../src/message-extractor.js";
+import { WhatsAppLink } from "../../src/whatsapp-link.js";
+import { EchoTracker } from "../../src/echo-tracker.js";
 
 const getRegisteredTool = (resourceLoader: any, name: string) =>
   resourceLoader
@@ -215,5 +219,83 @@ describe("Quote-Reply, React Tool & ACK_REACTION Regression Suite", () => {
       "react:m-fail-3:👀",
       "react:m-fail-3:",
     ]);
+  });
+
+  it("wires send_message replyToMessageId cleanly through real WhatsAppLink without crashing on options 3rd arg", async () => {
+    const chatA = "chat-real-wa@g.us";
+    store.ingestRawMessages([
+      {
+        key: { remoteJid: chatA, id: "msg-orig-wa", participant: "111@s.whatsapp.net", fromMe: false },
+        pushName: "Alice",
+        messageTimestamp: 1700000200,
+        message: { conversation: "Need a quote reply" },
+      } as any,
+    ]);
+
+    const mockSocket: any = {
+      ev: new EventEmitter(),
+      user: { id: "bot:1@s.whatsapp.net" },
+      sendPresenceUpdate: vi.fn().mockResolvedValue(undefined),
+      sendMessage: vi.fn().mockResolvedValue({}),
+      readMessages: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const waLink = new WhatsAppLink({
+      authDir: path.join(tmpDir, "auth"),
+      echoTracker: new EchoTracker(),
+      logger: pino({ level: "silent" }),
+      onMessage: vi.fn(),
+    });
+    waLink.attachSocketEvents(mockSocket);
+
+    let capturedResourceLoader: any;
+    const mockSession: any = {
+      getContextUsage: vi.fn().mockReturnValue(null),
+      prompt: vi.fn(async () => {
+        const sendMessageTool = getRegisteredTool(capturedResourceLoader, "send_message");
+        const res = await sendMessageTool.execute("tc-real-quote", {
+          text: "Quoted via real WhatsAppLink!",
+          replyToMessageId: "msg-orig-wa",
+        });
+        expect(res.isError).toBeUndefined();
+      }),
+      getLastAssistantText: vi.fn().mockReturnValue("Quoted via real WhatsAppLink!"),
+      dispose: vi.fn(),
+    };
+
+    const manager = new AgentSessionManager({
+      dataDir: tmpDir,
+      sharedAgentDir: path.join(tmpDir, "agent-home"),
+      model: { id: "test-model", provider: "mock" } as any,
+      modelRuntime: {} as any,
+      chatHistoryStore: store,
+      sessionFactory: vi.fn(async (opts: any) => {
+        capturedResourceLoader = opts.resourceLoader;
+        return { session: mockSession };
+      }),
+    });
+
+    await manager.deliverMessage(
+      "sess-real-quote",
+      chatA,
+      "reply please",
+      waLink,
+      undefined,
+      { isGroup: true },
+      { remoteJid: chatA, id: "msg-orig-wa", fromMe: false }
+    );
+
+    expect(mockSocket.sendMessage).toHaveBeenCalledWith(
+      chatA,
+      { text: "Quoted via real WhatsAppLink!", mentions: undefined },
+      expect.objectContaining({
+        quoted: {
+          key: expect.objectContaining({ remoteJid: chatA, id: "msg-orig-wa" }),
+          message: { conversation: "Need a quote reply" },
+        },
+      })
+    );
+    await waLink.stop();
+    await manager.disposeAll();
   });
 });

@@ -91,6 +91,12 @@ export interface InboundReactionEvent {
   timestampMs?: number;
 }
 
+export interface SendMessageOptions {
+  quoted?: proto.IWebMessageInfo;
+  mentions?: string[];
+  skipArchive?: boolean;
+}
+
 export interface GroupInfoSnapshot {
   subject?: string;
   description?: string;
@@ -668,12 +674,19 @@ export class WhatsAppLink {
   async sendMessage(
     chatJid: string,
     text: string,
-    explicitMentions?: string[],
-    options?: { quoted?: proto.IWebMessageInfo }
+    explicitMentionsOrOptions?: string[] | SendMessageOptions,
+    options?: SendMessageOptions
   ): Promise<string> {
     if (!this.socket) {
       throw new Error("Cannot send message: WhatsApp socket is not connected");
     }
+
+    const resolvedOptions = Array.isArray(explicitMentionsOrOptions)
+      ? options
+      : (explicitMentionsOrOptions ?? options);
+    const explicitMentions = Array.isArray(explicitMentionsOrOptions)
+      ? explicitMentionsOrOptions
+      : resolvedOptions?.mentions;
 
     const messageId = generateMessageIDV2(this.socket.user?.id);
     this.echoTracker.track(messageId);
@@ -683,8 +696,8 @@ export class WhatsAppLink {
     const mentions = Array.from(new Set([...autoMentions, ...(explicitMentions || [])]));
 
     const sendOpts: any = { messageId };
-    if (options?.quoted) {
-      sendOpts.quoted = options.quoted;
+    if (resolvedOptions?.quoted) {
+      sendOpts.quoted = resolvedOptions.quoted;
     }
 
     await this.socket.sendMessage(
