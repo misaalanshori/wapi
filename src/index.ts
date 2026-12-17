@@ -1032,12 +1032,28 @@ export async function main() {
 
   const agentHomeDir = path.join(config.dataDir, "pi-agent-home");
 
-  // Copy bundled skills to agentHomeDir if present
+  // Initialize Offline ASR Engine early so skills & agent preamble reflect actual availability
+  const asrEngine = new AsrEngine({
+    enabled: config.asr.enabled,
+    modelPath: config.asr.modelPath,
+    computeType: config.asr.computeType,
+    cpuThreads: config.asr.cpuThreads,
+    defaultLanguage: config.asr.defaultLanguage,
+    maxAudioSeconds: config.asr.maxAudioSeconds,
+    maxAudioBytes: config.asr.maxAudioBytes,
+    idleUnloadMinutes: config.asr.idleUnloadMinutes,
+    port: config.asr.port,
+  });
+
+  // Copy bundled skills to agentHomeDir if present (and prune audio-transcription if ASR is unavailable)
   try {
     const bundledSkillsDir = path.resolve("pi-agent-home/skills");
     const targetSkillsDir = path.join(agentHomeDir, "skills");
     await fs.mkdir(targetSkillsDir, { recursive: true });
     await fs.cp(bundledSkillsDir, targetSkillsDir, { recursive: true });
+    if (!asrEngine.isAvailable()) {
+      await fs.rm(path.join(targetSkillsDir, "audio-transcription"), { recursive: true, force: true });
+    }
   } catch (err) {
     logger.debug({ err }, "No bundled skills copied");
   }
@@ -1145,6 +1161,7 @@ export async function main() {
         waLink.fetchMessageHistory(count, oldestMsgKey, oldestMsgTimestampMs),
     },
     groupInfoFetcher: (jid) => waLink.getGroupInfo(jid),
+    asrEnabled: asrEngine.isAvailable(),
   });
 
   const messageDebouncer =
@@ -1171,19 +1188,6 @@ export async function main() {
           },
         })
       : undefined;
-
-  // Initialize Offline ASR Engine (shared Whisper worker + loopback HTTP daemon)
-  const asrEngine = new AsrEngine({
-    enabled: config.asr.enabled,
-    modelPath: config.asr.modelPath,
-    computeType: config.asr.computeType,
-    cpuThreads: config.asr.cpuThreads,
-    defaultLanguage: config.asr.defaultLanguage,
-    maxAudioSeconds: config.asr.maxAudioSeconds,
-    maxAudioBytes: config.asr.maxAudioBytes,
-    idleUnloadMinutes: config.asr.idleUnloadMinutes,
-    port: config.asr.port,
-  });
 
   // Initialize Session Gatekeeper
   const gatekeeper = new SessionGatekeeper({

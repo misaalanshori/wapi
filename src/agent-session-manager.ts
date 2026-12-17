@@ -75,7 +75,8 @@ export interface SessionPreambleInfo {
 export function buildDefaultPreamble(
   info: SessionPreambleInfo,
   tz: string,
-  customSystemPrompt?: string
+  customSystemPrompt?: string,
+  asrEnabled = false
 ): string {
   const lines: string[] = [];
   if (info.isGroup) {
@@ -135,6 +136,11 @@ export function buildDefaultPreamble(
   lines.push(
     `For long-running or event-driven scripts (Python, Node, Bash, tmux), never block a turn with sleep loops; create a 'hook' tool endpoint, launch detached with 'wapi-hook run <url> -- <cmd>' (or POST to the returned 127.0.0.1 URL), end your turn cleanly, and let the hook wake you up automatically into this chat when done.`
   );
+  if (asrEnabled) {
+    lines.push(
+      `Offline speech-to-text is enabled: inbound and quoted WhatsApp voice notes are automatically transcribed, and you can transcribe any local audio/video file via 'wapi-asr <file>' (see the 'audio-transcription' skill).`
+    );
+  }
   if (customSystemPrompt) {
     lines.push(`\n${customSystemPrompt}`);
   }
@@ -178,6 +184,7 @@ export interface AgentSessionManagerOptions {
   ollamaHost?: string;
   opendesignBaseUrl?: string;
   compactionConfig?: CompactionConfig;
+  asrEnabled?: boolean;
   fallbackModel?: any;
   fallbackCheckIdleMinutes?: number;
   fallbackCheckIdleMs?: number;
@@ -216,6 +223,7 @@ export class AgentSessionManager {
   private readonly chatHistoryStore?: ChatHistoryStore;
   private readonly chatHistoryFetcher?: ChatHistoryFetcher;
   private readonly groupInfoFetcher?: GroupInfoFetcher;
+  private readonly asrEnabled: boolean;
   private readonly extensionFactories?: (sessionDir: string, sessionId: string) => any[];
   private readonly sessionFactory: (options: any) => Promise<{ session: AgentSession; [key: string]: any }>;
   private readonly formatPreamble?: (infoOrJid: any, sessionId?: string) => string;
@@ -295,6 +303,7 @@ export class AgentSessionManager {
     this.chatHistoryStore = options.chatHistoryStore;
     this.chatHistoryFetcher = options.chatHistoryFetcher;
     this.groupInfoFetcher = options.groupInfoFetcher;
+    this.asrEnabled = options.asrEnabled ?? false;
     this.extensionFactories = options.extensionFactories;
     this.sessionFactory = options.sessionFactory ?? createAgentSession;
     this.formatPreamble = options.formatPreamble;
@@ -576,7 +585,7 @@ export class AgentSessionManager {
             ? this.formatPreamble(info)
             : this.formatPreamble(chatJid, sessionId);
       } else {
-        preambleText = buildDefaultPreamble(info, this.tz, this.customSystemPrompt);
+        preambleText = buildDefaultPreamble(info, this.tz, this.customSystemPrompt, this.asrEnabled);
       }
 
       const resourceLoader = new DefaultResourceLoader({

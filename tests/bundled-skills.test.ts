@@ -2,11 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
 import { formatSkillsForPrompt, loadSkillsFromDir } from "@earendil-works/pi-coding-agent";
+import { buildDefaultPreamble } from "../src/agent-session-manager.js";
 
 describe("bundled WAPI agent skills", () => {
   const skillsDir = path.resolve("pi-agent-home/skills");
 
-  it("loads all 19 WAPI tool and container utility skills with zero diagnostics", () => {
+  it("loads all 20 WAPI tool and container utility skills with zero diagnostics", () => {
     const { skills, diagnostics } = loadSkillsFromDir({
       dir: skillsDir,
       source: "user",
@@ -16,6 +17,7 @@ describe("bundled WAPI agent skills", () => {
 
     const names = skills.map((s) => s.name).sort();
     expect(names).toEqual([
+      "audio-transcription",
       "background-jobs-tmux",
       "chat-history",
       "data-and-diagrams",
@@ -150,6 +152,7 @@ describe("bundled WAPI agent skills", () => {
         "htop",
       ],
       "background-jobs-tmux": ["tmux", "wapi-hook", "htop", "venv"],
+      "audio-transcription": ["wapi-asr", "large-v3-turbo"],
     };
 
     for (const skill of skills) {
@@ -181,5 +184,16 @@ describe("bundled WAPI agent skills", () => {
     const sqliteSkill = skills.find((s) => s.name === "sqlite-storage")!;
     const sqliteContent = fs.readFileSync(sqliteSkill.filePath, "utf8");
     expect(sqliteContent).toContain("bookmarks");
+  });
+
+  it("includes offline ASR guidance in buildDefaultPreamble only when asrEnabled is true", () => {
+    const info = { chatJid: "62812345@s.whatsapp.net", isGroup: false, sessionId: "sess-1" };
+    const withoutAsr = buildDefaultPreamble(info, "Asia/Jakarta", undefined, false);
+    expect(withoutAsr).not.toContain("wapi-asr");
+    expect(withoutAsr).not.toContain("audio-transcription");
+
+    const withAsr = buildDefaultPreamble(info, "Asia/Jakarta", undefined, true);
+    expect(withAsr).toContain("wapi-asr");
+    expect(withAsr).toContain("audio-transcription");
   });
 });
