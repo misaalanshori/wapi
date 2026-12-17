@@ -16,6 +16,7 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends \
        bash ca-certificates git python3 python3-pip python3-venv make g++ \
        tmux ffmpeg imagemagick tesseract-ocr tesseract-ocr-ind python3-pil libimage-exiftool-perl \
+       qrencode zbar-tools graphviz fonts-dejavu-core fonts-noto-color-emoji \
        jq yq ripgrep fd-find fzf sqlite3 unzip zip p7zip-full pandoc poppler-utils qpdf \
        dnsutils whois nmap netcat-openbsd mtr-tiny traceroute httpie wget curl aria2 lynx w3m \
        tree file bc xxd bsdextrautils rsync zstd brotli htop espeak-ng sox \
@@ -24,7 +25,8 @@ RUN apt-get update \
 
 # 2. Python automation and research packages
 RUN pip3 install --no-cache-dir --break-system-packages \
-       playwright "requests>=2.32.0" httpx beautifulsoup4 lxml lxml_html_clean trafilatura pandas openpyxl matplotlib pillow pytesseract pyyaml rich tqdm selenium
+       playwright "requests>=2.32.0" httpx beautifulsoup4 lxml lxml_html_clean trafilatura pandas openpyxl matplotlib pillow pytesseract pyyaml rich tqdm selenium \
+       edge-tts yt-dlp pdfplumber pymupdf python-docx python-pptx icalendar dateparser duckdb
 
 # 3. Playwright Chromium browser & OS dependencies
 RUN python3 -m playwright install --with-deps chromium \
