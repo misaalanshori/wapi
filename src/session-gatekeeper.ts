@@ -23,6 +23,9 @@ export interface SessionGatekeeperOptions {
   onSessionResumed?: (sessionId: string, chatJid: string) => void | Promise<void>;
   onSessionStatus?: (sessionId: string, chatJid: string) => Promise<string> | string;
   onOllamaCommand?: (command: string, chatJid: string) => Promise<string> | string;
+  onStop?: (sessionId: string, chatJid: string) => Promise<string> | string;
+  onCompact?: (sessionId: string, chatJid: string, instructions?: string) => Promise<string> | string;
+  onThink?: (sessionId: string, chatJid: string, level?: string) => Promise<string> | string;
 }
 
 /**
@@ -37,6 +40,9 @@ export function formatHelpMessage(): string {
     "• `/deinit-session` — Pause the active session in this chat (stops scheduled tasks and hooks from firing here, and prints the session ID to resume later without losing files or memory).",
     "• `/session` — Show current session diagnostics: session ID, active/fallback model, token/cache/cost usage, active schedules, and active hooks.",
     "• `/steer <instructions>` — Redirect or interrupt an in-progress assistant turn mid-flight (e.g. `/steer stop searching and summarize what you have`).",
+    "• `/stop` (alias `/cancel`) — Abort the active turn and clear queued messages without pausing the session.",
+    "• `/compact [instructions]` — Compact conversation context immediately instead of waiting for idle auto-compaction.",
+    "• `/think [off|low|medium|high]` — View or change reasoning effort for this session.",
     "• `/ollama [status | models | info <model>]` — Manage/inspect Ollama providers (aliases: `/ollama-status`, `/ollama-models`, `/ollama-info <model>`):",
     "  - `/ollama` or `/ollama status` — Check local and cloud Ollama connection status.",
     "  - `/ollama models` — List available local and cloud Ollama models.",
@@ -55,6 +61,9 @@ export class SessionGatekeeper {
   private readonly onSessionResumed?: (sessionId: string, chatJid: string) => void | Promise<void>;
   private readonly onSessionStatus?: (sessionId: string, chatJid: string) => Promise<string> | string;
   private readonly onOllamaCommand?: (command: string, chatJid: string) => Promise<string> | string;
+  private readonly onStop?: (sessionId: string, chatJid: string) => Promise<string> | string;
+  private readonly onCompact?: (sessionId: string, chatJid: string, instructions?: string) => Promise<string> | string;
+  private readonly onThink?: (sessionId: string, chatJid: string, level?: string) => Promise<string> | string;
 
   private readonly initRegex = /^\/init-session\s+(\S+)(?:\s+([0-9a-f-]{36}))?$/i;
   private readonly chatLocks = new Map<string, Promise<any>>();
@@ -67,6 +76,9 @@ export class SessionGatekeeper {
     this.onSessionResumed = options.onSessionResumed;
     this.onSessionStatus = options.onSessionStatus;
     this.onOllamaCommand = options.onOllamaCommand;
+    this.onStop = options.onStop;
+    this.onCompact = options.onCompact;
+    this.onThink = options.onThink;
   }
 
   async handleMessage(msg: {
@@ -232,6 +244,43 @@ export class SessionGatekeeper {
           sessionId: activeSession.id,
         };
       }
+    }
+
+    if (/^\/(?:stop|cancel)$/i.test(cleanCommand)) {
+      const text = this.onStop
+        ? await this.onStop(activeSession.id, msg.chatJid)
+        : "Nothing is currently running.";
+      return {
+        type: "reply",
+        text,
+        sessionId: activeSession.id,
+      };
+    }
+
+    const compactMatch = cleanCommand.match(/^\/compact(?:\s+(.*))?$/i);
+    if (compactMatch) {
+      const instructions = compactMatch[1]?.trim() || undefined;
+      const text = this.onCompact
+        ? await this.onCompact(activeSession.id, msg.chatJid, instructions)
+        : "Compaction is not configured for this session.";
+      return {
+        type: "reply",
+        text,
+        sessionId: activeSession.id,
+      };
+    }
+
+    const thinkMatch = cleanCommand.match(/^\/think(?:\s+(.*))?$/i);
+    if (thinkMatch) {
+      const level = thinkMatch[1]?.trim() || undefined;
+      const text = this.onThink
+        ? await this.onThink(activeSession.id, msg.chatJid, level)
+        : "Thinking level control is not configured.";
+      return {
+        type: "reply",
+        text,
+        sessionId: activeSession.id,
+      };
     }
 
     const steerMatch = cleanCommand.match(/^\/steer(?:\s+(.*))?$/i);

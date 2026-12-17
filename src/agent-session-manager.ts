@@ -26,6 +26,17 @@ import type { CompactionConfig } from "./config.js";
 import { createOpenDesignExtension } from "./providers/opendesign.js";
 import { createOllamaExtension, executeOllamaCli } from "./providers/ollama.js";
 
+export type ThinkingLevelOption = "off" | "low" | "medium" | "high";
+const VALID_THINKING_LEVELS: ThinkingLevelOption[] = ["off", "low", "medium", "high"];
+
+function parseThinkingLevel(val: unknown): ThinkingLevelOption | undefined {
+  if (typeof val !== "string") return undefined;
+  const norm = val.trim().toLowerCase();
+  return VALID_THINKING_LEVELS.includes(norm as ThinkingLevelOption)
+    ? (norm as ThinkingLevelOption)
+    : undefined;
+}
+
 export interface ImageContent {
   type: "image";
   data: string;
@@ -190,6 +201,8 @@ export class AgentSessionManager {
   private readonly activeTurnSentTexts = new Map<string, Set<string>>();
   private readonly pendingCreations = new Map<string, Promise<AgentSession>>();
   private readonly sessionEpochs = new Map<string, number>();
+  private readonly turnCancelEpochs = new Map<string, number>();
+  private readonly sessionThinkingLevels = new Map<string, ThinkingLevelOption>();
   private readonly recentMessageKeysByChat = new Map<string, Map<string, { key: any; text: string }>>();
 
   private getEpoch(sessionId: string): number {
@@ -199,6 +212,16 @@ export class AgentSessionManager {
   private bumpEpoch(sessionId: string): number {
     const next = this.getEpoch(sessionId) + 1;
     this.sessionEpochs.set(sessionId, next);
+    return next;
+  }
+
+  private getTurnCancelEpoch(sessionId: string): number {
+    return this.turnCancelEpochs.get(sessionId) ?? 0;
+  }
+
+  private bumpTurnCancelEpoch(sessionId: string): number {
+    const next = this.getTurnCancelEpoch(sessionId) + 1;
+    this.turnCancelEpochs.set(sessionId, next);
     return next;
   }
 
@@ -356,6 +379,11 @@ export class AgentSessionManager {
         await fs.writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8");
       }
 
+      const persistedThinking = parseThinkingLevel(meta?.thinkingLevel);
+      const effectiveThinkingLevel =
+        this.sessionThinkingLevels.get(sessionId) ?? persistedThinking ?? this.thinkingLevel;
+      this.sessionThinkingLevels.set(sessionId, effectiveThinkingLevel);
+
       const defaultFactories = [
         registerSqliteStorageTool(
           path.join(sessionDir, "storage.sqlite"),
@@ -504,7 +532,7 @@ export class AgentSessionManager {
         cwd: sessionDir,
         agentDir: this.sharedAgentDir,
         model: this.model,
-        thinkingLevel: this.thinkingLevel,
+        thinkingLevel: effectiveThinkingLevel,
         modelRuntime: this.modelRuntime,
         resourceLoader,
         tools: [
@@ -561,6 +589,7 @@ export class AgentSessionManager {
   ): Promise<string | null> {
     this.compactionCoordinator?.cancelTimer(sessionId);
     const enqueueEpoch = this.getEpoch(sessionId);
+    const cancelEpoch = this.getTurnCancelEpoch(sessionId);
     const previous = this.sessionQueues.get(sessionId) || Promise.resolve();
 
     const currentTask = (async () => {
@@ -569,7 +598,10 @@ export class AgentSessionManager {
       } catch {
         // Ignore previous turn failure to avoid blocking subsequent turns
       }
-      if (this.getEpoch(sessionId) !== enqueueEpoch) {
+      if (
+        this.getEpoch(sessionId) !== enqueueEpoch ||
+        this.getTurnCancelEpoch(sessionId) !== cancelEpoch
+      ) {
         return null;
       }
       return this._executeDeliverMessage(
@@ -580,7 +612,8 @@ export class AgentSessionManager {
         images,
         preambleInfo,
         messageKey,
-        enqueueEpoch
+        enqueueEpoch,
+        cancelEpoch
       );
     })();
 
@@ -603,9 +636,13 @@ export class AgentSessionManager {
     images?: ImageContent[],
     preambleInfo?: Partial<SessionPreambleInfo>,
     messageKey?: any,
-    enqueueEpoch: number = this.getEpoch(sessionId)
+    enqueueEpoch: number = this.getEpoch(sessionId),
+    cancelEpoch: number = this.getTurnCancelEpoch(sessionId)
   ): Promise<string | null> {
-    if (this.getEpoch(sessionId) !== enqueueEpoch) {
+    if (
+      this.getEpoch(sessionId) !== enqueueEpoch ||
+      this.getTurnCancelEpoch(sessionId) !== cancelEpoch
+    ) {
       return null;
     }
     this.sessionSenders.set(sessionId, waLink as OutboundToolSender);
@@ -676,12 +713,12 @@ export class AgentSessionManager {
       if (progressCompleted) return;
       if (progressKey && typeof (waLink as any).editMessage === "function") {
         progressCompleted = true;
+        const wasStopped = this.getTurnCancelEpoch(sessionId) !== cancelEpoch;
+        const label = wasStopped
+          ? "⏹️ _Stopped_"
+          : `✅ _Completed (${turnsCount} turn${turnsCount === 1 ? "" : "s"})_`;
         try {
-          await (waLink as any).editMessage(
-            chatJid,
-            progressKey,
-            `✅ _Completed (${turnsCount} turn${turnsCount === 1 ? "" : "s"})_`
-          );
+          await (waLink as any).editMessage(chatJid, progressKey, label);
         } catch {
           // non-fatal
         }
@@ -702,13 +739,19 @@ export class AgentSessionManager {
       try {
         session = await this.getOrCreateSession(sessionId, chatJid, preambleInfo, waLink as any);
       } catch (initErr) {
-        if (this.getEpoch(sessionId) !== enqueueEpoch) {
+        if (
+          this.getEpoch(sessionId) !== enqueueEpoch ||
+          this.getTurnCancelEpoch(sessionId) !== cancelEpoch
+        ) {
           return null;
         }
         throw initErr;
       }
 
-      if (this.getEpoch(sessionId) !== enqueueEpoch) {
+      if (
+        this.getEpoch(sessionId) !== enqueueEpoch ||
+        this.getTurnCancelEpoch(sessionId) !== cancelEpoch
+      ) {
         return null;
       }
 
@@ -787,6 +830,12 @@ export class AgentSessionManager {
         await (session as any).prompt(text, promptOptions);
       } catch (err) {
         if (
+          this.getEpoch(sessionId) !== enqueueEpoch ||
+          this.getTurnCancelEpoch(sessionId) !== cancelEpoch
+        ) {
+          return null;
+        }
+        if (
           this.fallbackModel &&
           !this.fallbackActiveSessions.has(sessionId) &&
           typeof (session as any).setModel === "function"
@@ -796,6 +845,12 @@ export class AgentSessionManager {
             this.fallbackActiveSessions.add(sessionId);
             await (session as any).prompt(text, promptOptions);
           } catch (fallbackErr) {
+            if (
+              this.getEpoch(sessionId) !== enqueueEpoch ||
+              this.getTurnCancelEpoch(sessionId) !== cancelEpoch
+            ) {
+              return null;
+            }
             throw fallbackErr;
           }
         } else {
@@ -805,7 +860,10 @@ export class AgentSessionManager {
 
       const reply = session.getLastAssistantText();
 
-      if (this.getEpoch(sessionId) !== enqueueEpoch) {
+      if (
+        this.getEpoch(sessionId) !== enqueueEpoch ||
+        this.getTurnCancelEpoch(sessionId) !== cancelEpoch
+      ) {
         return null;
       }
 
@@ -833,7 +891,10 @@ export class AgentSessionManager {
         }
         const chunks = chunkMessage(cleanReply, 4000);
         for (const chunk of chunks) {
-          if (this.getEpoch(sessionId) !== enqueueEpoch) {
+          if (
+            this.getEpoch(sessionId) !== enqueueEpoch ||
+            this.getTurnCancelEpoch(sessionId) !== cancelEpoch
+          ) {
             return null;
           }
           await waLink.sendMessage(chatJid, chunk);
@@ -961,6 +1022,9 @@ export class AgentSessionManager {
       lines.push("• Active Context: Not yet evaluated");
     }
 
+    const effectiveThinking = await this.resolvePersistedThinkingLevel(sessionId);
+    lines.splice(4, 0, `• Thinking: \`${effectiveThinking}\``);
+
     const { input = 0, output = 0, cacheRead = 0, cacheWrite = 0 } = stats?.tokens ?? {};
     const promptTokens = input + cacheRead + cacheWrite;
     lines.push(`• Prompt Volume: ${promptTokens.toLocaleString("en-US")} tokens`);
@@ -1052,8 +1116,177 @@ export class AgentSessionManager {
     return null;
   }
 
+  async stopSession(sessionId: string): Promise<{ stopped: boolean }> {
+    const wasBusy = this.isSessionStreaming(sessionId) || this.sessionQueues.has(sessionId);
+    this.bumpTurnCancelEpoch(sessionId);
+
+    const session = this.liveSessions.get(sessionId);
+    if (session) {
+      try {
+        (session as any).clearQueue?.();
+      } catch {
+        // ignore clearQueue error
+      }
+      if (typeof (session as any).abort === "function") {
+        try {
+          await (session as any).abort();
+        } catch {
+          // ignore abort error
+        }
+      }
+    }
+
+    return { stopped: wasBusy };
+  }
+
+  async compactSessionNow(
+    sessionId: string,
+    chatJid: string,
+    customInstructions?: string
+  ): Promise<string> {
+    this.compactionCoordinator?.cancelTimer(sessionId);
+    const enqueueEpoch = this.getEpoch(sessionId);
+    const cancelEpoch = this.getTurnCancelEpoch(sessionId);
+    const previous = this.sessionQueues.get(sessionId) || Promise.resolve();
+
+    let responseMessage = "🗜️ Context compacted.";
+    const task = (async () => {
+      try {
+        await previous;
+      } catch {
+        // ignore previous turn error
+      }
+      if (
+        this.getEpoch(sessionId) !== enqueueEpoch ||
+        this.getTurnCancelEpoch(sessionId) !== cancelEpoch
+      ) {
+        responseMessage = "ℹ️ Compaction cancelled.";
+        return;
+      }
+
+      const session = await this.getOrCreateSession(sessionId, chatJid);
+      if (
+        this.getEpoch(sessionId) !== enqueueEpoch ||
+        this.getTurnCancelEpoch(sessionId) !== cancelEpoch
+      ) {
+        responseMessage = "ℹ️ Compaction cancelled.";
+        return;
+      }
+
+      const beforeTokens =
+        typeof (session as any).getContextUsage === "function"
+          ? (session as any).getContextUsage()?.tokens
+          : undefined;
+
+      const instructions =
+        customInstructions?.trim() ||
+        this.compactionCoordinator?.buildSandwichParameters().instructions ||
+        "Compact conversation history concisely while preserving goals, decisions, and recent context.";
+
+      if (typeof (session as any).compact !== "function") {
+        responseMessage = "ℹ️ Compaction is not supported by this session.";
+        return;
+      }
+
+      try {
+        await (session as any).compact(instructions);
+        const afterTokens =
+          typeof (session as any).getContextUsage === "function"
+            ? (session as any).getContextUsage()?.tokens
+            : undefined;
+        if (typeof afterTokens === "number" && this.compactionCoordinator) {
+          this.compactionCoordinator.recordTurnTokens(sessionId, afterTokens);
+        }
+        if (typeof beforeTokens === "number" && typeof afterTokens === "number") {
+          responseMessage = `🗜️ Context compacted: ${beforeTokens.toLocaleString("en-US")} → ${afterTokens.toLocaleString("en-US")} tokens.`;
+        } else {
+          responseMessage = "🗜️ Context compacted.";
+        }
+      } catch (err: any) {
+        responseMessage = `ℹ️ Compaction skipped: ${err?.message || String(err)}`;
+      }
+    })();
+
+    this.sessionQueues.set(sessionId, task);
+    try {
+      await task;
+      return responseMessage;
+    } finally {
+      if (this.sessionQueues.get(sessionId) === task) {
+        this.sessionQueues.delete(sessionId);
+      }
+    }
+  }
+
+  private async resolvePersistedThinkingLevel(sessionId: string): Promise<ThinkingLevelOption> {
+    const cached = this.sessionThinkingLevels.get(sessionId);
+    if (cached) return cached;
+
+    try {
+      const metaPath = path.join(this.getSessionDir(sessionId), "meta.json");
+      const raw = await fs.readFile(metaPath, "utf8");
+      const meta = JSON.parse(raw);
+      const parsed = parseThinkingLevel(meta?.thinkingLevel);
+      if (parsed) {
+        this.sessionThinkingLevels.set(sessionId, parsed);
+        return parsed;
+      }
+    } catch {
+      // ignore missing meta
+    }
+    return this.thinkingLevel;
+  }
+
+  getSessionThinkingLevel(sessionId: string): ThinkingLevelOption {
+    return this.sessionThinkingLevels.get(sessionId) ?? this.thinkingLevel;
+  }
+
+  async setSessionThinkingLevel(
+    sessionId: string,
+    chatJid: string,
+    rawLevel?: string
+  ): Promise<string> {
+    const trimmed = rawLevel?.trim();
+    if (!trimmed) {
+      const current = await this.resolvePersistedThinkingLevel(sessionId);
+      return `🧠 Thinking level: \`${current}\`\nUsage: \`/think <off|low|medium|high>\``;
+    }
+
+    const parsed = parseThinkingLevel(trimmed);
+    if (!parsed) {
+      return `Invalid thinking level "${trimmed}". Valid options: \`off\`, \`low\`, \`medium\`, \`high\`.`;
+    }
+
+    this.sessionThinkingLevels.set(sessionId, parsed);
+    const live = this.liveSessions.get(sessionId);
+    if (live && typeof (live as any).setThinkingLevel === "function") {
+      (live as any).setThinkingLevel(parsed);
+    }
+
+    const sessionDir = this.getSessionDir(sessionId);
+    const metaPath = path.join(sessionDir, "meta.json");
+    try {
+      await fs.mkdir(sessionDir, { recursive: true });
+      let meta: any = { sessionId, chatJid };
+      try {
+        const raw = await fs.readFile(metaPath, "utf8");
+        meta = { ...JSON.parse(raw), sessionId, chatJid };
+      } catch {
+        // initialize fresh meta object
+      }
+      meta.thinkingLevel = parsed;
+      await fs.writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8");
+    } catch {
+      // non-fatal disk persistence
+    }
+
+    return `🧠 Thinking level set to \`${parsed}\`.`;
+  }
+
   async disposeSession(sessionId: string): Promise<void> {
     this.bumpEpoch(sessionId);
+    this.turnCancelEpochs.delete(sessionId);
+    this.sessionThinkingLevels.delete(sessionId);
     this.compactionCoordinator?.cancelTimer(sessionId);
     this.fallbackActiveSessions.delete(sessionId);
     this.sessionChatJids.delete(sessionId);
@@ -1081,6 +1314,8 @@ export class AgentSessionManager {
       }
     }
     this.liveSessions.clear();
+    this.turnCancelEpochs.clear();
+    this.sessionThinkingLevels.clear();
     this.fallbackActiveSessions.clear();
     this.sessionChatJids.clear();
     this.sessionSenders.clear();

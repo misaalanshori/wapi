@@ -563,6 +563,20 @@ export async function main() {
     onOllamaCommand: async (cmd, chatJid) => {
       return agentManager.handleOllamaCommand(cmd, chatJid);
     },
+    onStop: async (sessionId) => {
+      const hadDebounced = Boolean(messageDebouncer?.hasPending(sessionId));
+      messageDebouncer?.cancelSession(sessionId);
+      const { stopped } = await agentManager.stopSession(sessionId);
+      return stopped || hadDebounced
+        ? "🛑 Stopped the active turn and cleared queued messages. Your session is still active."
+        : "Nothing is currently running in this session.";
+    },
+    onCompact: async (sessionId, chatJid, instructions) => {
+      return agentManager.compactSessionNow(sessionId, chatJid, instructions);
+    },
+    onThink: async (sessionId, chatJid, level) => {
+      return agentManager.setSessionThinkingLevel(sessionId, chatJid, level);
+    },
   });
 
   const echoTracker = new EchoTracker();

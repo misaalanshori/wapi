@@ -44,6 +44,17 @@ describe("SessionGatekeeper", () => {
       expect(decision.type).toBe("drop");
     });
 
+    it("silently drops /stop, /cancel, /compact, and /think", async () => {
+      for (const cmd of ["/stop", "/cancel", "/compact", "/think high"]) {
+        const decision = await gatekeeper.handleMessage({
+          chatJid,
+          senderJid: "user@s.whatsapp.net",
+          text: cmd,
+        });
+        expect(decision.type).toBe("drop");
+      }
+    });
+
     it("silently drops /init-session with wrong secret", async () => {
       const decision = await gatekeeper.handleMessage({
         chatJid,
@@ -250,6 +261,9 @@ describe("SessionGatekeeper", () => {
         expect(decision.text).toContain("/deinit-session");
         expect(decision.text).toContain("/session");
         expect(decision.text).toContain("/steer <instructions>");
+        expect(decision.text).toContain("/stop");
+        expect(decision.text).toContain("/compact");
+        expect(decision.text).toContain("/think");
         expect(decision.text).toContain("/ollama");
         expect(decision.text).toContain("/ollama status");
         expect(decision.text).toContain("/ollama models");
@@ -292,6 +306,53 @@ describe("SessionGatekeeper", () => {
         expect(decision.sessionId).toBe(sessionId);
         expect(decision.text).toBe("/help me fix this");
       }
+    });
+
+    it("routes /stop, /cancel, /compact, and /think in active sessions", async () => {
+      const onStop = vi.fn().mockResolvedValue("Stopped active turn");
+      const onCompact = vi.fn().mockResolvedValue("Compacted!");
+      const onThink = vi.fn().mockResolvedValue("Thinking set to high");
+
+      const gk = new SessionGatekeeper({
+        secretWord: SECRET,
+        registry,
+        sessionExistsOnDisk: () => true,
+        onStop,
+        onCompact,
+        onThink,
+      });
+
+      const stopRes = await gk.handleMessage({
+        chatJid,
+        senderJid: "user@s.whatsapp.net",
+        text: "@bot /stop",
+      });
+      expect(stopRes).toEqual({ type: "reply", text: "Stopped active turn", sessionId });
+      expect(onStop).toHaveBeenCalledWith(sessionId, chatJid);
+
+      const cancelRes = await gk.handleMessage({
+        chatJid,
+        senderJid: "user@s.whatsapp.net",
+        text: "/cancel",
+      });
+      expect(cancelRes).toEqual({ type: "reply", text: "Stopped active turn", sessionId });
+      expect(onStop).toHaveBeenCalledTimes(2);
+
+      const compactRes = await gk.handleMessage({
+        chatJid,
+        senderJid: "user@s.whatsapp.net",
+        text: "/compact keep postgres schema details",
+      });
+      expect(compactRes).toEqual({ type: "reply", text: "Compacted!", sessionId });
+      expect(onCompact).toHaveBeenCalledWith(sessionId, chatJid, "keep postgres schema details");
+
+      const thinkRes = await gk.handleMessage({
+        chatJid,
+        senderJid: "user@s.whatsapp.net",
+        text: "/think high",
+      });
+      expect(thinkRes).toEqual({ type: "reply", text: "Thinking set to high", sessionId });
+      expect(onThink).toHaveBeenCalledWith(sessionId, chatJid, "high");
     });
 
     it("forwards normal messages to the agent", async () => {
