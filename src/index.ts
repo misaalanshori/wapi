@@ -45,6 +45,7 @@ export interface InboundMessageHandlerDeps {
   >;
   mediaManager: Pick<MediaManager, "downloadAndSaveImage" | "downloadAndSaveDocument">;
   chatHistoryBuffer: ChatHistoryBuffer;
+  chatHistoryStore?: Pick<ChatHistoryStore, "attachMediaPath">;
   groupMetadataCache: Map<string, GroupMetadataCacheEntry>;
   debounceEnabled?: boolean;
   debounceMs?: number;
@@ -65,6 +66,7 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
     waLink,
     mediaManager,
     chatHistoryBuffer,
+    chatHistoryStore,
     groupMetadataCache,
     readAllMessages = false,
   } = deps;
@@ -267,6 +269,9 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
               decision.rawMessage,
               sock
             );
+            if (msg.messageId) {
+              chatHistoryStore?.attachMediaPath(msg.chatJid, msg.messageId, saved.filePath);
+            }
             images = [
               {
                 type: "image",
@@ -301,6 +306,9 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
               msg.quoted.rawMessage,
               sock
             );
+            if (msg.quoted.stanzaId) {
+              chatHistoryStore?.attachMediaPath(msg.chatJid, msg.quoted.stanzaId, saved.filePath);
+            }
             images = [
               {
                 type: "image",
@@ -325,6 +333,9 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
               decision.rawMessage,
               sock
             );
+            if (msg.messageId) {
+              chatHistoryStore?.attachMediaPath(msg.chatJid, msg.messageId, saved.filePath);
+            }
             const sizeKb = Math.round(saved.sizeBytes / 1024);
             const docNotice = `[Attached Document: "${saved.fileName}" saved at "${saved.filePath}" (${sizeKb} KB, mime: ${saved.mimeType})]`;
             promptText = promptText ? `${docNotice}\n${promptText}` : docNotice;
@@ -347,6 +358,9 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
               msg.quoted.rawMessage,
               sock
             );
+            if (msg.quoted.stanzaId) {
+              chatHistoryStore?.attachMediaPath(msg.chatJid, msg.quoted.stanzaId, saved.filePath);
+            }
             const sizeKb = Math.round(saved.sizeBytes / 1024);
             const quotedDocNotice = `[Quoted Document: "${saved.fileName}" saved at "${saved.filePath}" (${sizeKb} KB, mime: ${saved.mimeType})]`;
             promptText = `${quotedDocNotice}\n${promptText}`;
@@ -614,6 +628,7 @@ export async function main() {
     waLink,
     mediaManager,
     chatHistoryBuffer,
+    chatHistoryStore,
     groupMetadataCache,
     debouncer: messageDebouncer,
     readAllMessages: config.readAllMessages,

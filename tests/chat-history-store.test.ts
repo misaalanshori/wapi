@@ -139,4 +139,63 @@ describe("ChatHistoryStore", () => {
     expect(ctx?.map((m) => m.messageId)).toEqual(["m2", "m3", "m4", "m5"]);
     expect(store.aroundMessage({ chatJid: chatB, messageId: "m3" })).toBeNull();
   });
+
+  it("migrates legacy DBs without media_path, attaches mediaPath, and preserves it across re-ingest", () => {
+    const legacyDb = new Database(":memory:");
+    legacyDb.exec(`
+      CREATE TABLE chat_messages (
+        rowid         INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_jid      TEXT NOT NULL,
+        message_id    TEXT NOT NULL,
+        sender_jid    TEXT NOT NULL,
+        sender_name   TEXT,
+        sender_phone  TEXT,
+        sender_lid    TEXT,
+        from_me       INTEGER NOT NULL DEFAULT 0,
+        kind          TEXT NOT NULL,
+        text          TEXT NOT NULL,
+        quoted_author TEXT,
+        quoted_text   TEXT,
+        timestamp_ms  INTEGER NOT NULL,
+        raw_key_json  TEXT NOT NULL,
+        UNIQUE(chat_jid, message_id)
+      );
+    `);
+
+    const migratedStore = new ChatHistoryStore(legacyDb);
+    try {
+      const docMsg = {
+        key: { remoteJid: chatA, id: "doc-1", participant: "628111@s.whatsapp.net", fromMe: false },
+        pushName: "Alice",
+        messageTimestamp: 1700000600,
+        message: {
+          documentMessage: {
+            fileName: "invoice-q4.pdf",
+            caption: "Q4 invoice attached",
+            mimetype: "application/pdf",
+          },
+        },
+      } as any;
+
+      migratedStore.ingestRawMessages([docMsg]);
+      expect(migratedStore.getMessageById(chatA, "doc-1")?.mediaPath).toBeNull();
+
+      const updated = migratedStore.attachMediaPath(chatA, "doc-1", "/data/sessions/s1/media/invoice-q4.pdf");
+      expect(updated).toBe(true);
+      expect(migratedStore.getMessageById(chatA, "doc-1")?.mediaPath).toBe(
+        "/data/sessions/s1/media/invoice-q4.pdf"
+      );
+
+      // Missing ID returns false cleanly
+      expect(migratedStore.attachMediaPath(chatB, "doc-1", "/tmp/wrong.pdf")).toBe(false);
+
+      // Re-ingesting the same message must preserve stored media_path
+      migratedStore.ingestRawMessages([docMsg]);
+      expect(migratedStore.getMessageById(chatA, "doc-1")?.mediaPath).toBe(
+        "/data/sessions/s1/media/invoice-q4.pdf"
+      );
+    } finally {
+      migratedStore.close();
+    }
+  });
 });

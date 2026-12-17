@@ -16,6 +16,7 @@ export interface StoredChatMessage {
   quotedAuthor: string | null;
   quotedText: string | null;
   timestampMs: number;
+  mediaPath: string | null;
   rawKey: proto.IMessageKey;
 }
 
@@ -117,6 +118,7 @@ function buildFilterClauses(
 export class ChatHistoryStore {
   private readonly db: Database.Database;
   private readonly upsertStmt: Database.Statement;
+  private readonly attachMediaStmt: Database.Statement;
 
   constructor(dbPathOrDb: string | Database.Database) {
     if (typeof dbPathOrDb === "string") {
@@ -128,6 +130,10 @@ export class ChatHistoryStore {
     }
 
     this.initSchema();
+
+    this.attachMediaStmt = this.db.prepare(
+      `UPDATE chat_messages SET media_path = ? WHERE chat_jid = ? AND message_id = ?`
+    );
 
     this.upsertStmt = this.db.prepare(`
       INSERT INTO chat_messages (
@@ -161,6 +167,7 @@ export class ChatHistoryStore {
         quoted_text   TEXT,
         timestamp_ms  INTEGER NOT NULL,
         raw_key_json  TEXT NOT NULL,
+        media_path    TEXT,
         UNIQUE(chat_jid, message_id)
       );
 
@@ -193,6 +200,11 @@ export class ChatHistoryStore {
         VALUES (new.rowid, new.text, COALESCE(new.sender_name, ''), COALESCE(new.quoted_text, ''));
       END;
     `);
+
+    const cols = this.db.prepare("PRAGMA table_info(chat_messages)").all() as { name: string }[];
+    if (!cols.some((c) => c.name === "media_path")) {
+      this.db.exec(`ALTER TABLE chat_messages ADD COLUMN media_path TEXT;`);
+    }
   }
 
   ingestRawMessages(rawMessages: proto.IWebMessageInfo[]): number {
@@ -349,6 +361,12 @@ export class ChatHistoryStore {
     return effectiveOrder === "desc" ? mapped.reverse() : mapped;
   }
 
+  attachMediaPath(chatJid: string, messageId: string, mediaPath: string): boolean {
+    if (!chatJid || !messageId || !mediaPath) return false;
+    const info = this.attachMediaStmt.run(mediaPath, chatJid, messageId);
+    return info.changes > 0;
+  }
+
   getMessageById(chatJid: string, messageId: string): StoredChatMessage | null {
     const row = this.db
       .prepare(`SELECT * FROM chat_messages WHERE chat_jid = ? AND message_id = ? LIMIT 1`)
@@ -426,6 +444,7 @@ export class ChatHistoryStore {
       quotedAuthor: row.quoted_author,
       quotedText: row.quoted_text,
       timestampMs: row.timestamp_ms,
+      mediaPath: row.media_path ?? null,
       rawKey,
     };
   }

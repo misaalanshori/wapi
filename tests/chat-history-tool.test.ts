@@ -124,4 +124,19 @@ describe("chat_history tool", () => {
     const r2 = await registeredTool.execute("tc-e2", { action: "around" });
     expect(r2.isError).toBe(true);
   });
+
+  it("includes [file: ...] media paths in search output even when body text is truncated", async () => {
+    const longCaption = `Invoice report ${"detail ".repeat(100)}`;
+    seedMsg(chatA, "media-1", "2026-12-03T10:00:00+07:00", "Alice", longCaption);
+    store.attachMediaPath(chatA, "media-1", "/data/sessions/s1/media/invoice-1.pdf");
+
+    const res = await registeredTool.execute("tc-media", {
+      action: "search",
+      query: "Invoice",
+    });
+
+    const out = res.content[0].text;
+    expect(out).toContain("...[file:".replace("...[file:", "... [file: /data/sessions/s1/media/invoice-1.pdf]"));
+    expect(out).toContain("[file: /data/sessions/s1/media/invoice-1.pdf]");
+  });
 });
