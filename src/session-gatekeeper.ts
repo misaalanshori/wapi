@@ -49,7 +49,7 @@ export function formatHelpMessage(): string {
     "• `/session` — Show current session diagnostics: session ID, active/fallback model, token/cache/cost usage, active schedules, and active hooks.",
     "• `/schedules` — List all schedules (active and inactive) in this session.",
     "• `/schedules-log [-n <count>]` — Show recent schedule run logs (default 20, max 200, e.g. `/schedules-log -n 100`).",
-    "• `/history [-n <count>] [--thinking]` — Peek into the session's Pi transcript from the last N user messages (default 5, max 50), including assistant monologue, tool calls, and optional full `--thinking` output.",
+    "• `/history [-n <count>] [--thinking] [--full|--full-long]` — Peek into the session's Pi transcript from the last N user messages (default 5, max 50). Tool calls default to compact 1-line previews; `--full` shows capped args/results, `--full-long` sends untruncated output, and `--thinking` includes full thinking text.",
     "• `/steer <instructions>` — Redirect or interrupt an in-progress assistant turn mid-flight (e.g. `/steer stop searching and summarize what you have`).",
     "• `/stop` (alias `/cancel`) — Abort the active turn and clear queued messages without pausing the session.",
     "• `/compact [instructions]` — Compact conversation context immediately instead of waiting for idle auto-compaction.",

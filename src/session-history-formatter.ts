@@ -1,17 +1,23 @@
+import path from "path";
 import { stripTimeAwareTags } from "pi-time-aware";
+
+export type HistoryDetailLevel = "compact" | "full" | "full_long";
 
 export interface HistoryCommandOptions {
   count: number;
   includeThinking: boolean;
+  detail: HistoryDetailLevel;
 }
 
 const DEFAULT_HISTORY_COUNT = 5;
 const MAX_HISTORY_COUNT = 50;
 const MAX_TOOL_ARGS_CHARS = 600;
 const MAX_TOOL_RESULT_CHARS = 800;
+const MAX_COMPACT_RESULT_CHARS = 80;
+const MAX_COMPACT_ERROR_CHARS = 120;
 
 export const HISTORY_USAGE =
-  "Usage: /history [-n <user_messages>] [--thinking] (default -n 5, max 50; flags can be in any order)";
+  "Usage: /history [-n <user_messages>] [--thinking] [--full|--full-long] (default -n 5, max 50; flags can be in any order)";
 
 export function parseHistoryCommandArgs(
   rawArgs: string
@@ -20,13 +26,14 @@ export function parseHistoryCommandArgs(
   if (!trimmed) {
     return {
       ok: true,
-      options: { count: DEFAULT_HISTORY_COUNT, includeThinking: false },
+      options: { count: DEFAULT_HISTORY_COUNT, includeThinking: false, detail: "compact" },
     };
   }
 
   const tokens = trimmed.split(/\s+/);
   let count = DEFAULT_HISTORY_COUNT;
   let includeThinking = false;
+  let detail: HistoryDetailLevel = "compact";
 
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
@@ -34,6 +41,18 @@ export function parseHistoryCommandArgs(
 
     if (lower === "--thinking") {
       includeThinking = true;
+      continue;
+    }
+
+    if (lower === "--full-long") {
+      detail = "full_long";
+      continue;
+    }
+
+    if (lower === "--full") {
+      if (detail !== "full_long") {
+        detail = "full";
+      }
       continue;
     }
 
@@ -76,7 +95,7 @@ export function parseHistoryCommandArgs(
     return { ok: false, usage: HISTORY_USAGE };
   }
 
-  return { ok: true, options: { count, includeThinking } };
+  return { ok: true, options: { count, includeThinking, detail } };
 }
 
 function formatTimestampInTz(value: string | number | undefined, tz: string): string {
@@ -103,9 +122,19 @@ function sanitizeFencedCode(text: string): string {
   return text.replace(/```/g, "`\u200b`\u200b`");
 }
 
+function sanitizeInlineCode(text: string): string {
+  return text.replace(/`/g, "'");
+}
+
 function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   return `${text.slice(0, maxChars)}\n... (truncated, ${text.length} chars total)`;
+}
+
+function truncateSingleLine(text: string, maxChars: number): string {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxChars) return collapsed;
+  return `${collapsed.slice(0, maxChars)}...`;
 }
 
 function quoteLines(text: string): string {
@@ -136,7 +165,77 @@ function extractTextAndImageBlocks(content: unknown): string {
   return parts.join("\n");
 }
 
-function formatToolArgs(args: unknown): string {
+export function formatCompactToolCallPreview(name: string, rawArgs: unknown): string {
+  const args =
+    rawArgs && typeof rawArgs === "object" ? (rawArgs as Record<string, unknown>) : undefined;
+  if (!args) return "";
+
+  if (name === "bash" && args.command) {
+    const cmd = sanitizeInlineCode(String(args.command).trim().replace(/\s+/g, " "));
+    return `: \`${cmd.slice(0, 40)}${cmd.length > 40 ? "..." : ""}\``;
+  }
+  if (name === "sqlite_storage" && args.action) {
+    return `: ${String(args.action)}`;
+  }
+  if (name === "schedule" && args.action) {
+    return `: ${String(args.action)}${args.label ? ` (${String(args.label)})` : ""}`;
+  }
+  if (name === "hook" && args.action) {
+    return `: ${String(args.action)}${args.label ? ` (${String(args.label)})` : ""}`;
+  }
+  if (name === "send_file" && args.filePath) {
+    return `: ${path.basename(String(args.filePath))}`;
+  }
+  if (name === "send_message" && args.text) {
+    const preview = stripTimeAwareTags(String(args.text)).trim().replace(/\s+/g, " ");
+    return `: "${preview.slice(0, 40)}${preview.length > 40 ? "..." : ""}"`;
+  }
+  if (name === "react" && args.emoji !== undefined) {
+    return args.emoji ? `: ${String(args.emoji)}` : ": clear";
+  }
+  if (name === "send_poll" && args.question) {
+    const q = String(args.question).trim();
+    return `: "${q.slice(0, 35)}${q.length > 35 ? "..." : ""}"`;
+  }
+  if (name === "send_location") {
+    return args.name
+      ? `: ${String(args.name)}`
+      : `: (${String(args.latitude)}, ${String(args.longitude)})`;
+  }
+  if (name === "send_contact" && args.fullName) {
+    return `: ${String(args.fullName)}`;
+  }
+  if (name === "poll_results") {
+    return args.pollMessageId ? `: ${String(args.pollMessageId)}` : ": recent";
+  }
+  if (name === "group_info") {
+    return args.query ? `: "${String(args.query)}"` : "";
+  }
+  if (name === "no_reply") {
+    return args.reason ? `: "${truncateSingleLine(String(args.reason), 40)}"` : "";
+  }
+  if ((name === "read" || name === "write" || name === "edit") && args.path) {
+    return `: \`${sanitizeInlineCode(path.basename(String(args.path)))}\``;
+  }
+  if (name === "grep" && args.pattern) {
+    return `: "${truncateSingleLine(String(args.pattern), 40)}"`;
+  }
+  if ((name === "find" || name === "ls") && (args.pattern || args.path)) {
+    const target = args.pattern ?? args.path;
+    return `: \`${sanitizeInlineCode(truncateSingleLine(String(target), 40))}\``;
+  }
+
+  let fallback = "";
+  try {
+    fallback = JSON.stringify(args);
+  } catch {
+    fallback = String(args);
+  }
+  if (!fallback || fallback === "{}") return "";
+  return `: \`${sanitizeInlineCode(truncateSingleLine(fallback, 60))}\``;
+}
+
+function formatToolArgs(args: unknown, detail: HistoryDetailLevel): string {
   if (args === undefined || args === null) return "";
   let serialized: string;
   if (typeof args === "string") {
@@ -149,16 +248,17 @@ function formatToolArgs(args: unknown): string {
     }
   }
   if (!serialized || serialized === "{}") return "";
-  const capped = truncateText(serialized, MAX_TOOL_ARGS_CHARS);
-  if (!capped.includes("\n") && capped.length <= 100 && !capped.includes("`")) {
-    return `\`${capped}\``;
+  const body =
+    detail === "full_long" ? serialized : truncateText(serialized, MAX_TOOL_ARGS_CHARS);
+  if (!body.includes("\n") && body.length <= 100 && !body.includes("`")) {
+    return `\`${body}\``;
   }
-  return `\n\`\`\`${sanitizeFencedCode(capped)}\`\`\``;
+  return `\n\`\`\`${sanitizeFencedCode(body)}\`\`\``;
 }
 
 export function formatSessionTranscript(
   entries: any[],
-  options: { count: number; includeThinking: boolean; tz: string }
+  options: { count: number; includeThinking: boolean; tz: string; detail?: HistoryDetailLevel }
 ): string {
   if (!Array.isArray(entries) || entries.length === 0) {
     return "No session transcript recorded yet.";
@@ -176,6 +276,7 @@ export function formatSessionTranscript(
     return "No session transcript recorded yet.";
   }
 
+  const detail: HistoryDetailLevel = options.detail ?? "compact";
   const targetCount = Math.min(
     MAX_HISTORY_COUNT,
     Math.max(1, Math.trunc(options.count || DEFAULT_HISTORY_COUNT))
@@ -184,9 +285,14 @@ export function formatSessionTranscript(
   const startIdx = userIndices[userIndices.length - shownUserCount];
   const slice = entries.slice(startIdx);
 
-  const thinkingNote = options.includeThinking ? " | _+ full thinking_" : "";
+  const metaExtras: string[] = [];
+  if (detail === "full") metaExtras.push("_+ full_");
+  else if (detail === "full_long") metaExtras.push("_+ full-long_");
+  if (options.includeThinking) metaExtras.push("_+ full thinking_");
+  const extrasSuffix = metaExtras.length > 0 ? ` | ${metaExtras.join(" | ")}` : "";
+
   const blocks: string[] = [
-    `*Session Transcript*\n_Last ${shownUserCount} of ${userIndices.length} user turn(s) | TZ: ${options.tz}_${thinkingNote}`,
+    `*Session Transcript*\n_Last ${shownUserCount} of ${userIndices.length} user turn(s) | TZ: ${options.tz}_${extrasSuffix}`,
   ];
 
   for (const entry of slice) {
@@ -245,14 +351,19 @@ export function formatSessionTranscript(
       }
 
       for (const tc of toolCalls) {
-        const formattedArgs = formatToolArgs(tc.arguments);
-        parts.push(
-          formattedArgs
-            ? formattedArgs.startsWith("\n")
-              ? `- \`${tc.name}\`${formattedArgs}`
-              : `- \`${tc.name}\` ${formattedArgs}`
-            : `- \`${tc.name}\``
-        );
+        if (detail === "compact") {
+          const preview = formatCompactToolCallPreview(tc.name, tc.arguments);
+          parts.push(`- \`${tc.name}\`${preview}`);
+        } else {
+          const formattedArgs = formatToolArgs(tc.arguments, detail);
+          parts.push(
+            formattedArgs
+              ? formattedArgs.startsWith("\n")
+                ? `- \`${tc.name}\`${formattedArgs}`
+                : `- \`${tc.name}\` ${formattedArgs}`
+              : `- \`${tc.name}\``
+          );
+        }
       }
 
       if (parts.length === 1) {
@@ -273,9 +384,14 @@ export function formatSessionTranscript(
       const resultText = extractTextAndImageBlocks(msg.content);
       if (!resultText) {
         blocks.push(`- \`${toolName}\` ${statusBadge}`);
+      } else if (detail === "compact") {
+        const cap = msg.isError ? MAX_COMPACT_ERROR_CHARS : MAX_COMPACT_RESULT_CHARS;
+        const snippet = sanitizeInlineCode(truncateSingleLine(resultText, cap));
+        blocks.push(`- \`${toolName}\` ${statusBadge}: \`${snippet}\``);
       } else {
-        const capped = truncateText(resultText, MAX_TOOL_RESULT_CHARS);
-        blocks.push(`- \`${toolName}\` ${statusBadge}\n\`\`\`${sanitizeFencedCode(capped)}\`\`\``);
+        const body =
+          detail === "full_long" ? resultText : truncateText(resultText, MAX_TOOL_RESULT_CHARS);
+        blocks.push(`- \`${toolName}\` ${statusBadge}\n\`\`\`${sanitizeFencedCode(body)}\`\`\``);
       }
       continue;
     }

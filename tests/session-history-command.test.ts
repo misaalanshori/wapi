@@ -23,42 +23,54 @@ describe("/history command", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  it("parses -n and --thinking flags in any order and validates invalid inputs", () => {
+  it("parses -n, --thinking, --full, and --full-long flags in any order and validates invalid inputs", () => {
     expect(parseHistoryCommandArgs("")).toEqual({
       ok: true,
-      options: { count: 5, includeThinking: false },
+      options: { count: 5, includeThinking: false, detail: "compact" },
     });
     expect(parseHistoryCommandArgs("-n 3")).toEqual({
       ok: true,
-      options: { count: 3, includeThinking: false },
+      options: { count: 3, includeThinking: false, detail: "compact" },
     });
     expect(parseHistoryCommandArgs("--thinking")).toEqual({
       ok: true,
-      options: { count: 5, includeThinking: true },
+      options: { count: 5, includeThinking: true, detail: "compact" },
     });
     expect(parseHistoryCommandArgs("-n 3 --thinking")).toEqual({
       ok: true,
-      options: { count: 3, includeThinking: true },
+      options: { count: 3, includeThinking: true, detail: "compact" },
     });
     expect(parseHistoryCommandArgs("--thinking -n 3")).toEqual({
       ok: true,
-      options: { count: 3, includeThinking: true },
+      options: { count: 3, includeThinking: true, detail: "compact" },
+    });
+    expect(parseHistoryCommandArgs("--full --thinking -n 2")).toEqual({
+      ok: true,
+      options: { count: 2, includeThinking: true, detail: "full" },
+    });
+    expect(parseHistoryCommandArgs("-n 2 --full-long --thinking")).toEqual({
+      ok: true,
+      options: { count: 2, includeThinking: true, detail: "full_long" },
+    });
+    expect(parseHistoryCommandArgs("--full-long --full 4")).toEqual({
+      ok: true,
+      options: { count: 4, includeThinking: false, detail: "full_long" },
     });
     expect(parseHistoryCommandArgs("--thinking -n=10")).toEqual({
       ok: true,
-      options: { count: 10, includeThinking: true },
+      options: { count: 10, includeThinking: true, detail: "compact" },
     });
     expect(parseHistoryCommandArgs("3 --thinking")).toEqual({
       ok: true,
-      options: { count: 3, includeThinking: true },
+      options: { count: 3, includeThinking: true, detail: "compact" },
     });
     expect(parseHistoryCommandArgs("--thinking 3")).toEqual({
       ok: true,
-      options: { count: 3, includeThinking: true },
+      options: { count: 3, includeThinking: true, detail: "compact" },
     });
     expect(parseHistoryCommandArgs("-n 999 --thinking")).toEqual({
       ok: true,
-      options: { count: 50, includeThinking: true },
+      options: { count: 50, includeThinking: true, detail: "compact" },
     });
 
     expect(parseHistoryCommandArgs("-n").ok).toBe(false);
@@ -68,7 +80,10 @@ describe("/history command", () => {
     expect(parseHistoryCommandArgs("--thinking foo").ok).toBe(false);
   });
 
-  it("formats last N user turns with WhatsApp syntax, tool calls/results, no_reply, and optional full thinking", () => {
+  it("formats compact (default), --full (capped), and --full-long (untruncated) tool calls and results", () => {
+    const longCmd = "echo " + "A".repeat(750);
+    const longOutput = "OUTPUT_" + "B".repeat(1000) + "_END";
+
     const entries: any[] = [
       {
         type: "message",
@@ -91,9 +106,12 @@ describe("/history command", () => {
         message: {
           role: "assistant",
           content: [
-            { type: "thinking", thinking: "Step 1: inspect sqlite alerts table carefully.\nStep 2: decide whether to notify." },
+            {
+              type: "thinking",
+              thinking: "Step 1: inspect sqlite alerts table carefully.\nStep 2: decide whether to notify.",
+            },
             { type: "text", text: "Checking alerts now." },
-            { type: "toolCall", name: "bash", arguments: { command: "echo hi ```md```" } },
+            { type: "toolCall", name: "bash", arguments: { command: longCmd } },
           ],
         },
       },
@@ -104,7 +122,7 @@ describe("/history command", () => {
           role: "toolResult",
           toolName: "bash",
           isError: false,
-          content: [{ type: "text", text: "output with ```fences``` inside" }],
+          content: [{ type: "text", text: `output with \`\`\`fences\`\`\` ${longOutput}` }],
         },
       },
       {
@@ -135,36 +153,55 @@ describe("/history command", () => {
       },
     ];
 
-    const hidden = formatSessionTranscript(entries, {
+    // 1. Default compact mode: 1-line previews matching progress log style
+    const compact = formatSessionTranscript(entries, {
       count: 1,
       includeThinking: false,
       tz: "Asia/Jakarta",
     });
-    expect(hidden).not.toContain("Old turn 1");
-    expect(hidden).toContain("*Session Transcript*");
-    expect(hidden).toContain("_Last 1 of 2 user turn(s) | TZ: Asia/Jakarta_");
-    expect(hidden).toContain("*User* _[2026-12-25 09:00:00]_");
-    expect(hidden).toContain("> [Scheduled task] Check alerts");
-    expect(hidden).toContain("_Thinking hidden (use --thinking to view)_");
-    expect(hidden).not.toContain("Step 1: inspect sqlite alerts table carefully.");
-    expect(hidden).toContain("Checking alerts now.");
-    expect(hidden).toContain("- `bash`");
-    expect(hidden).toContain("_[OK]_");
-    expect(hidden).toContain("- `no_reply`");
-    expect(hidden).toContain("*ERROR*");
-    expect(hidden).toContain("Internal closing note after no_reply.");
-    // Triple backticks inside payload are sanitized so WhatsApp code blocks don't break
-    expect(hidden).toContain("`\u200b`\u200b`fences`\u200b`\u200b`");
+    expect(compact).not.toContain("Old turn 1");
+    expect(compact).toContain("*Session Transcript*");
+    expect(compact).toContain("_Last 1 of 2 user turn(s) | TZ: Asia/Jakarta_");
+    expect(compact).toContain("*User* _[2026-12-25 09:00:00]_");
+    expect(compact).toContain("> [Scheduled task] Check alerts");
+    expect(compact).toContain("_Thinking hidden (use --thinking to view)_");
+    expect(compact).not.toContain("Step 1: inspect sqlite alerts table carefully.");
+    expect(compact).toContain("Checking alerts now.");
+    expect(compact).toContain(`- \`bash\`: \`echo ${"A".repeat(35)}...\``);
+    expect(compact).not.toContain("_END");
+    expect(compact).not.toContain("```");
+    expect(compact).toContain('- `no_reply`: "nothing new"');
+    expect(compact).toContain("- `no_reply` *ERROR*: `sample error`");
+    expect(compact).toContain("Internal closing note after no_reply.");
 
-    const shown = formatSessionTranscript(entries, {
+    // 2. --full mode: capped fenced args/results with truncation notice & backtick sanitization
+    const full = formatSessionTranscript(entries, {
       count: 1,
-      includeThinking: true,
+      includeThinking: false,
+      detail: "full",
       tz: "Asia/Jakarta",
     });
-    expect(shown).toContain("_+ full thinking_");
-    expect(shown).toContain("_Thinking:_");
-    expect(shown).toContain("> Step 1: inspect sqlite alerts table carefully.");
-    expect(shown).toContain("> Step 2: decide whether to notify.");
+    expect(full).toContain("_+ full_");
+    expect(full).toContain("```");
+    expect(full).toContain("... (truncated,");
+    expect(full).not.toContain("_END");
+    expect(full).toContain("`\u200b`\u200b`fences`\u200b`\u200b`");
+
+    // 3. --full-long + --thinking: completely untruncated args, outputs, and full thinking
+    const fullLong = formatSessionTranscript(entries, {
+      count: 1,
+      includeThinking: true,
+      detail: "full_long",
+      tz: "Asia/Jakarta",
+    });
+    expect(fullLong).toContain("_+ full-long_");
+    expect(fullLong).toContain("_+ full thinking_");
+    expect(fullLong).toContain("_Thinking:_");
+    expect(fullLong).toContain("> Step 1: inspect sqlite alerts table carefully.");
+    expect(fullLong).toContain("> Step 2: decide whether to notify.");
+    expect(fullLong).toContain(longCmd);
+    expect(fullLong).toContain(longOutput);
+    expect(fullLong).not.toContain("... (truncated,");
   });
 
   it("routes /history through SessionGatekeeper and documents it in /help", async () => {
@@ -182,17 +219,20 @@ describe("/history command", () => {
       onHistory,
     });
 
-    expect(formatHelpMessage()).toContain("/history");
+    const help = formatHelpMessage();
+    expect(help).toContain("/history");
+    expect(help).toContain("--full-long");
 
     const res = await gatekeeper.handleMessage({
       chatJid,
       senderJid: chatJid,
-      text: "/history --thinking -n 2",
+      text: "/history --thinking -n 2 --full-long",
     });
     expect(res).toEqual({ type: "reply", text: "TRANSCRIPT", sessionId });
     expect(onHistory).toHaveBeenCalledWith(sessionId, chatJid, {
       count: 2,
       includeThinking: true,
+      detail: "full_long",
     });
 
     const bad = await gatekeeper.handleMessage({

@@ -29,7 +29,10 @@ import { chunkMessage } from "./message-chunker.js";
 import { createTimeAwareExtension, stripTimeAwareTags } from "pi-time-aware";
 import { CompactionCoordinator } from "./compaction-coordinator.js";
 import type { CompactionConfig } from "./config.js";
-import { formatSessionTranscript } from "./session-history-formatter.js";
+import {
+  formatSessionTranscript,
+  type HistoryDetailLevel,
+} from "./session-history-formatter.js";
 import { createOpenDesignExtension } from "./providers/opendesign.js";
 import { createOllamaExtension, executeOllamaCli } from "./providers/ollama.js";
 
@@ -1267,7 +1270,7 @@ export class AgentSessionManager {
 
   async getSessionTranscript(
     sessionId: string,
-    options: { count: number; includeThinking: boolean }
+    options: { count: number; includeThinking: boolean; detail?: HistoryDetailLevel }
   ): Promise<string> {
     const live = this.liveSessions.get(sessionId);
     if (live && typeof (live as any).sessionManager?.getBranch === "function") {
@@ -1275,6 +1278,7 @@ export class AgentSessionManager {
       return formatSessionTranscript(entries, {
         count: options.count,
         includeThinking: options.includeThinking,
+        detail: options.detail,
         tz: this.tz,
       });
     }
@@ -1330,6 +1334,7 @@ export class AgentSessionManager {
     return formatSessionTranscript(entries, {
       count: options.count,
       includeThinking: options.includeThinking,
+      detail: options.detail,
       tz: this.tz,
     });
   }
