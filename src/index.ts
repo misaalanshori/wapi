@@ -1231,9 +1231,9 @@ export async function main() {
     onThink: async (sessionId, chatJid, level) => {
       return agentManager.setSessionThinkingLevel(sessionId, chatJid, level);
     },
-    onSchedules: async (sessionId, _chatJid, includeInactive) => {
+    onSchedules: async (sessionId, _chatJid, options) => {
       const records = await scheduler.listAllSchedules(sessionId);
-      return formatSchedulesList(records, scheduler.getTimezone(), includeInactive);
+      return formatSchedulesList(records, scheduler.getTimezone(), options);
     },
     onSchedulesLog: async (sessionId, _chatJid, limit) => {
       const runs = await scheduler.listScheduleRuns(sessionId, { limit });

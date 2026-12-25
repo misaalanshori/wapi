@@ -31,8 +31,11 @@ function formatTimestampInTz(iso: string, tz: string): string {
 export function formatSchedulesList(
   records: ScheduleRecord[],
   tz: string,
-  includeInactive = false
+  options?: boolean | { includeInactive?: boolean; includePrompt?: boolean }
 ): string {
+  const includeInactive =
+    typeof options === "boolean" ? options : (options?.includeInactive ?? false);
+  const includePrompt = typeof options === "boolean" ? false : (options?.includePrompt ?? false);
   const active = records.filter((r) => r.enabled === 1);
   const inactive = records.filter((r) => r.enabled === 0);
 
@@ -57,8 +60,12 @@ export function formatSchedulesList(
         : rec.lastFiredAt
         ? `Last fired: ${formatTimestampInTz(rec.lastFiredAt, tz)} (${tz})`
         : `Was due: ${formatTimestampInTz(rec.nextFireAt, tz)} (${tz})`;
+    const header = `• [${status}] ${title}${idPart}\n  ${kindPart} | ${timePart}`;
+    if (!includePrompt) {
+      return header;
+    }
     const promptPreview = rec.prompt.length > 100 ? `${rec.prompt.slice(0, 97)}...` : rec.prompt;
-    return `• [${status}] ${title}${idPart}\n  ${kindPart} | ${timePart}\n  Prompt: "${promptPreview}"`;
+    return `${header}\n  Prompt: "${promptPreview}"`;
   };
 
   if (!includeInactive) {

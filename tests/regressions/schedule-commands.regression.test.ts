@@ -23,9 +23,9 @@ describe("/schedules and /schedules-log commands", () => {
     db.close();
   });
 
-  it("documents /schedules --inactive and /schedules-log in /help", () => {
+  it("documents /schedules [--inactive] [--prompt] and /schedules-log in /help", () => {
     const help = formatHelpMessage();
-    expect(help).toContain("/schedules [--inactive]");
+    expect(help).toContain("/schedules [--inactive] [--prompt]");
     expect(help).toContain("/schedules-log");
   });
 
@@ -47,7 +47,10 @@ describe("/schedules and /schedules-log commands", () => {
       text: "/schedules",
     });
     expect(listRes).toEqual({ type: "reply", text: "SCHEDULES_OUT", sessionId });
-    expect(onSchedules).toHaveBeenLastCalledWith(sessionId, chatJid, false);
+    expect(onSchedules).toHaveBeenLastCalledWith(sessionId, chatJid, {
+      includeInactive: false,
+      includePrompt: false,
+    });
 
     const listInactiveRes = await gatekeeper.handleMessage({
       chatJid,
@@ -55,7 +58,40 @@ describe("/schedules and /schedules-log commands", () => {
       text: "/schedules --inactive",
     });
     expect(listInactiveRes).toEqual({ type: "reply", text: "SCHEDULES_OUT", sessionId });
-    expect(onSchedules).toHaveBeenLastCalledWith(sessionId, chatJid, true);
+    expect(onSchedules).toHaveBeenLastCalledWith(sessionId, chatJid, {
+      includeInactive: true,
+      includePrompt: false,
+    });
+
+    await gatekeeper.handleMessage({
+      chatJid,
+      senderJid: chatJid,
+      text: "/schedules --prompt",
+    });
+    expect(onSchedules).toHaveBeenLastCalledWith(sessionId, chatJid, {
+      includeInactive: false,
+      includePrompt: true,
+    });
+
+    await gatekeeper.handleMessage({
+      chatJid,
+      senderJid: chatJid,
+      text: "/schedules --prompt --inactive",
+    });
+    expect(onSchedules).toHaveBeenLastCalledWith(sessionId, chatJid, {
+      includeInactive: true,
+      includePrompt: true,
+    });
+
+    await gatekeeper.handleMessage({
+      chatJid,
+      senderJid: chatJid,
+      text: "/schedules --inactive --prompt",
+    });
+    expect(onSchedules).toHaveBeenLastCalledWith(sessionId, chatJid, {
+      includeInactive: true,
+      includePrompt: true,
+    });
 
     const badSchedCalls = onSchedules.mock.calls.length;
     const badSchedRes = await gatekeeper.handleMessage({
@@ -65,7 +101,7 @@ describe("/schedules and /schedules-log commands", () => {
     });
     expect(badSchedRes.type).toBe("reply");
     if (badSchedRes.type === "reply") {
-      expect(badSchedRes.text).toContain("Usage: /schedules [--inactive]");
+      expect(badSchedRes.text).toContain("Usage: /schedules [--inactive] [--prompt]");
     }
     expect(onSchedules).toHaveBeenCalledTimes(badSchedCalls);
 
@@ -166,11 +202,12 @@ describe("/schedules and /schedules-log commands", () => {
       },
     ];
 
-    // Default: active only, with subtle hint about hidden inactive schedules
+    // Default: active only, no prompt text, with subtle hint about hidden inactive schedules
     const activeOnlyText = formatSchedulesList(sampleRecords, "Asia/Jakarta");
     expect(activeOnlyText).toContain("*Active Schedules* (1)");
     expect(activeOnlyText).toContain("Morning Brief");
     expect(activeOnlyText).toContain("2026-12-26 08:00:00");
+    expect(activeOnlyText).not.toContain("Summarize today's calendar");
     expect(activeOnlyText).not.toContain("id-done");
     expect(activeOnlyText).toContain("/schedules --inactive");
 
@@ -179,13 +216,23 @@ describe("/schedules and /schedules-log commands", () => {
     expect(onlyInactiveDefault).toContain("No active schedules");
     expect(onlyInactiveDefault).toContain("/schedules --inactive");
 
-    // With --inactive: shows both active and inactive sections
+    // With --inactive (no prompt)
     const listText = formatSchedulesList(sampleRecords, "Asia/Jakarta", true);
     expect(listText).toContain("1 active, 1 inactive");
     expect(listText).toContain("Morning Brief");
     expect(listText).toContain("2026-12-26 08:00:00");
     expect(listText).toContain("id-done");
     expect(listText).toContain("INACTIVE");
+    expect(listText).not.toContain("Summarize today's calendar");
+    expect(listText).not.toContain("One-off reminder");
+
+    // With --inactive and --prompt
+    const withPromptText = formatSchedulesList(sampleRecords, "Asia/Jakarta", {
+      includeInactive: true,
+      includePrompt: true,
+    });
+    expect(withPromptText).toContain('Prompt: "Summarize today\'s calendar and emails"');
+    expect(withPromptText).toContain('Prompt: "One-off reminder"');
 
     const logText = formatScheduleRunsLog(
       [
