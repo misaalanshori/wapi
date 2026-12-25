@@ -20,7 +20,7 @@ Use it to push real-time text updates into WhatsApp **before** your current turn
 ## Duplicate Suppression Rule
 - WAPI suppresses your final end-of-turn response **only if** it matches a text already sent via `send_message` **verbatim** (after trimming).
 - If you send an update via `send_message` and then paraphrase or repeat it in your final reply ("Just sent that over! Here is the summary again..."), the user will receive two redundant chat bubbles.
-- Either end the turn with only genuinely new follow-up information, or match verbatim / keep your final note minimal when the update was already sent in full.
+- Either end the turn with only genuinely new follow-up information, match verbatim, or call `no_reply` when the update was already sent in full and no final message should be delivered.
 
 ## Behavior & Limits
 - Supports WhatsApp formatting and `@phone` mentions (which WAPI converts to clickable group mentions).

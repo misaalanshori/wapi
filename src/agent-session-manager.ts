@@ -13,6 +13,7 @@ import { registerScheduleTool } from "./schedule-tool.js";
 import { registerHookTool } from "./hook-tool.js";
 import { registerSendFileTool, type SendFileSender } from "./send-file-tool.js";
 import { registerSendMessageTool, type SendMessageSender } from "./send-message-tool.js";
+import { registerNoReplyTool } from "./no-reply-tool.js";
 import { registerSendPollTool, type SendPollSender } from "./send-poll-tool.js";
 import { registerSendLocationTool, type SendLocationSender } from "./send-location-tool.js";
 import { registerSendContactTool, type SendContactSender } from "./send-contact-tool.js";
@@ -110,13 +111,13 @@ export function buildDefaultPreamble(
   }
   lines.push(`Current timezone is ${tz}.`);
   lines.push(
-    `A fired schedule's output goes straight to this WhatsApp chat, so make sure your response is something worth sending.`
+    `A fired schedule's output goes straight to this WhatsApp chat, so make sure your response is something worth sending (or call 'no_reply' if there is nothing actionable to notify the user about).`
   );
   lines.push(
     `To send a file, image, document (PDF, CSV, TXT, etc.), or audio back to the user, use the 'send_file' tool with the local file path (supports optional 'replyToMessageId').`
   );
   lines.push(
-    `To send an immediate standalone text message to this chat mid-turn (for example, a heads-up or intermediate result before long work), use the 'send_message' tool (supports optional 'replyToMessageId' to quote a specific message). Your final assistant response at the end of a turn is delivered automatically, so do not repeat text already sent via 'send_message'.`
+    `To send an immediate standalone text message to this chat mid-turn (for example, a heads-up or intermediate result before long work), use the 'send_message' tool (supports optional 'replyToMessageId' to quote a specific message). Your final assistant response at the end of a turn is delivered automatically, so do not repeat text already sent via 'send_message' — call 'no_reply' if you want to suppress any extra closing message.`
   );
   lines.push(
     `To react with an emoji on a specific WhatsApp message without adding chat clutter (using its msg:<id> or chat_history ID), use the 'react' tool.`
@@ -233,6 +234,7 @@ export class AgentSessionManager {
   private readonly sessionChatJids = new Map<string, string>();
   private readonly sessionSenders = new Map<string, OutboundToolSender>();
   private readonly activeTurnSentTexts = new Map<string, Set<string>>();
+  private readonly activeTurnNoReply = new Map<string, { suppressed: boolean; reason?: string }>();
   private readonly pendingCreations = new Map<string, Promise<AgentSession>>();
   private readonly sessionEpochs = new Map<string, number>();
   private readonly turnCancelEpochs = new Map<string, number>();
@@ -488,6 +490,13 @@ export class AgentSessionManager {
           },
           resolveQuoted
         ),
+        registerNoReplyTool((reason) => {
+          const state = this.activeTurnNoReply.get(sessionId);
+          if (state) {
+            state.suppressed = true;
+            state.reason = reason;
+          }
+        }, isSessionActive),
         registerReactTool(
           chatJid,
           {
@@ -762,6 +771,8 @@ export class AgentSessionManager {
     this.recordInboundMessageKeys(chatJid, text, messageKey);
     const sentMidTurnTexts = new Set<string>();
     this.activeTurnSentTexts.set(sessionId, sentMidTurnTexts);
+    const turnNoReply: { suppressed: boolean; reason?: string } = { suppressed: false };
+    this.activeTurnNoReply.set(sessionId, turnNoReply);
 
     if (
       !deliveryOptions?.skipMarkAsRead &&
@@ -812,6 +823,9 @@ export class AgentSessionManager {
             return;
           }
           if (turnFinished && !progressKey) {
+            return;
+          }
+          if (!progressKey && turnNoReply.suppressed) {
             return;
           }
           const progressText = `⏳ _Working on your request..._\n\n${progressSteps.join("\n")}`;
@@ -938,6 +952,8 @@ export class AgentSessionManager {
                   argPreview = tc.arguments?.pollMessageId ? `: ${tc.arguments.pollMessageId}` : ": recent";
                 } else if (tc.name === "group_info") {
                   argPreview = tc.arguments?.query ? `: "${tc.arguments.query}"` : "";
+                } else if (tc.name === "no_reply") {
+                  argPreview = tc.arguments?.reason ? `: "${String(tc.arguments.reason).slice(0, 40)}"` : "";
                 }
                 progressSteps.push(`• 🛠 \`${tc.name}\`${argPreview}`);
               }
@@ -1028,6 +1044,9 @@ export class AgentSessionManager {
         await finalizeProgressBubble();
 
         const cleanReply = stripTimeAwareTags(reply);
+        if (turnNoReply.suppressed) {
+          return null;
+        }
         if (cleanReply.trim().length === 0) {
           return null;
         }
@@ -1056,6 +1075,9 @@ export class AgentSessionManager {
       turnFinished = true;
       if (this.activeTurnSentTexts.get(sessionId) === sentMidTurnTexts) {
         this.activeTurnSentTexts.delete(sessionId);
+      }
+      if (this.activeTurnNoReply.get(sessionId) === turnNoReply) {
+        this.activeTurnNoReply.delete(sessionId);
       }
       if (typeof unsubscribe === "function") {
         unsubscribe();

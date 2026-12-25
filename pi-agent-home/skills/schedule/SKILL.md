@@ -14,6 +14,7 @@ When a schedule fires, WAPI wakes you up in this exact WhatsApp chat with your c
 
 ## Writing Effective Wake-Up Prompts
 - Because fired schedule responses go directly to the user in WhatsApp, make every `prompt` self-contained: include what to check (files, `sqlite_storage` tables, scripts, or web lookups), what action to take, and in groups include `@phone` if you need to tag someone specific.
+- If a fired schedule checks something and finds nothing actionable or worth notifying the user about, call `no_reply({ reason: "..." })` so WAPI stays silent instead of sending a useless update.
 - Always provide a concise `label` (e.g. `"morning-brief"`, `"dentist-reminder"`) so schedules stay readable in `list` and `/session`.
 
 ## Hygiene & Guardrails

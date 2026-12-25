@@ -7,7 +7,7 @@ import { buildDefaultPreamble } from "../src/agent-session-manager.js";
 describe("bundled WAPI agent skills", () => {
   const skillsDir = path.resolve("pi-agent-home/skills");
 
-  it("loads all 20 WAPI tool and container utility skills with zero diagnostics", () => {
+  it("loads all 21 WAPI tool and container utility skills with zero diagnostics", () => {
     const { skills, diagnostics } = loadSkillsFromDir({
       dir: skillsDir,
       source: "user",
@@ -27,6 +27,7 @@ describe("bundled WAPI agent skills", () => {
       "hooks",
       "media-audio-video",
       "network-and-diagnostics",
+      "no-reply",
       "poll-results",
       "react",
       "schedule",
@@ -47,6 +48,7 @@ describe("bundled WAPI agent skills", () => {
       react: "react",
       schedule: "schedule",
       "chat-history": "chat_history",
+      "no-reply": "no_reply",
       "send-contact": "send_contact",
       "send-file": "send_file",
       "send-location": "send_location",

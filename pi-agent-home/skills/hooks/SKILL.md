@@ -12,6 +12,7 @@ It lets code you launch in `bash` wake you up asynchronously when finished or wh
 - **`hook`**: Event- or completion-driven ("wake me when this Python scraper, build, test suite, or watcher script finishes or detects something").
 - **`schedule`**: Wall-clock time-driven ("wake me every morning at 8am" or "in 30 minutes").
 - **`send_message`**: Immediate heads-up mid-turn before ending the turn or moving to the next tool step.
+- **`no_reply`**: Suppress the automatic end-of-turn message when a hook wakes you up with nothing worth notifying the user about (or after sending everything via `send_message`).
 - **Never** run `sleep 30`, polling loops, or slow multi-minute scripts inline inside a blocking `bash` call when you can detach them with a `hook`.
 
 ## Recommended Workflow (Crash-Safe Pattern)
