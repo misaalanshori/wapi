@@ -29,6 +29,7 @@ import { chunkMessage } from "./message-chunker.js";
 import { createTimeAwareExtension, stripTimeAwareTags } from "pi-time-aware";
 import { CompactionCoordinator } from "./compaction-coordinator.js";
 import type { CompactionConfig } from "./config.js";
+import { formatSessionTranscript } from "./session-history-formatter.js";
 import { createOpenDesignExtension } from "./providers/opendesign.js";
 import { createOllamaExtension, executeOllamaCli } from "./providers/ollama.js";
 
@@ -653,6 +654,7 @@ export class AgentSessionManager {
           ...(this.hookEngine ? ["hook"] : []),
           "send_file",
           "send_message",
+          "no_reply",
           "send_poll",
           "send_location",
           "send_contact",
@@ -1261,6 +1263,75 @@ export class AgentSessionManager {
   async handleOllamaCommand(commandText: string, _chatJid?: string): Promise<string> {
     const raw = commandText.replace(/^@\S+\s*/, "").trim();
     return executeOllamaCli(raw, { baseUrl: this.ollamaHost });
+  }
+
+  async getSessionTranscript(
+    sessionId: string,
+    options: { count: number; includeThinking: boolean }
+  ): Promise<string> {
+    const live = this.liveSessions.get(sessionId);
+    if (live && typeof (live as any).sessionManager?.getBranch === "function") {
+      const entries = (live as any).sessionManager.getBranch();
+      return formatSessionTranscript(entries, {
+        count: options.count,
+        includeThinking: options.includeThinking,
+        tz: this.tz,
+      });
+    }
+
+    const sessionDir = this.getSessionDir(sessionId);
+    const piSessionDir = path.join(sessionDir, "pi-sessions");
+    const metaPath = path.join(sessionDir, "meta.json");
+
+    let targetFile: string | null = null;
+    try {
+      const rawMeta = await fs.readFile(metaPath, "utf8");
+      const meta = JSON.parse(rawMeta) as { piSessionFile?: string };
+      if (meta.piSessionFile) {
+        const exists = await fs
+          .access(meta.piSessionFile)
+          .then(() => true)
+          .catch(() => false);
+        if (exists) {
+          targetFile = meta.piSessionFile;
+        }
+      }
+    } catch {
+      // no meta.json yet
+    }
+
+    if (!targetFile) {
+      try {
+        const dirEntries = await fs.readdir(piSessionDir);
+        const candidates = await Promise.all(
+          dirEntries
+            .filter((f) => f.endsWith(".jsonl"))
+            .map(async (f) => {
+              const fullPath = path.join(piSessionDir, f);
+              const stat = await fs.stat(fullPath);
+              return { fullPath, mtimeMs: stat.mtimeMs };
+            })
+        );
+        candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        if (candidates.length > 0) {
+          targetFile = candidates[0].fullPath;
+        }
+      } catch {
+        // no pi-sessions dir yet
+      }
+    }
+
+    if (!targetFile) {
+      return "No session transcript recorded yet.";
+    }
+
+    const sessionManager = SessionManager.open(targetFile, piSessionDir);
+    const entries = sessionManager.getBranch();
+    return formatSessionTranscript(entries, {
+      count: options.count,
+      includeThinking: options.includeThinking,
+      tz: this.tz,
+    });
   }
 
   private recordInboundMessageKeys(chatJid: string, text: string, messageKey: any): void {

@@ -30,6 +30,7 @@ import { ChatHistoryBuffer } from "./chat-history-buffer.js";
 import { ChatHistoryStore, normalizeMessageTimestampMs } from "./chat-history-store.js";
 import { MessageDebouncer } from "./message-debouncer.js";
 import { HookEngine } from "./hook-engine.js";
+import { chunkMessage } from "./message-chunker.js";
 
 export function applyWhatsAppMessageUpdates(
   updates: any[],
@@ -597,7 +598,10 @@ export function createInboundMessageHandler(deps: InboundMessageHandlerDeps) {
         activeDebouncer?.cancelByChatJid(msg.chatJid);
         chatHistoryBuffer.clear(msg.chatJid);
       }
-      await waLink.sendMessage(msg.chatJid, decision.text);
+      const chunks = chunkMessage(decision.text, 4000);
+      for (const chunk of chunks) {
+        await waLink.sendMessage(msg.chatJid, chunk);
+      }
       return;
     }
 
@@ -1234,6 +1238,9 @@ export async function main() {
     onSchedulesLog: async (sessionId, _chatJid, limit) => {
       const runs = await scheduler.listScheduleRuns(sessionId, { limit });
       return formatScheduleRunsLog(runs, limit, scheduler.getTimezone());
+    },
+    onHistory: async (sessionId, _chatJid, options) => {
+      return agentManager.getSessionTranscript(sessionId, options);
     },
     audioTranscriptionEnabled: asrEngine.isAvailable(),
   });

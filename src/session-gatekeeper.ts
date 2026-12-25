@@ -1,6 +1,10 @@
 import crypto from "crypto";
 import type { SessionRegistry } from "./session-registry.js";
 import type { MessageKind } from "./message-extractor.js";
+import {
+  parseHistoryCommandArgs,
+  type HistoryCommandOptions,
+} from "./session-history-formatter.js";
 
 export type GatekeeperDecision =
   | { type: "drop" }
@@ -28,6 +32,7 @@ export interface SessionGatekeeperOptions {
   onThink?: (sessionId: string, chatJid: string, level?: string) => Promise<string> | string;
   onSchedules?: (sessionId: string, chatJid: string) => Promise<string> | string;
   onSchedulesLog?: (sessionId: string, chatJid: string, limit: number) => Promise<string> | string;
+  onHistory?: (sessionId: string, chatJid: string, options: HistoryCommandOptions) => Promise<string> | string;
   audioTranscriptionEnabled?: boolean;
 }
 
@@ -44,6 +49,7 @@ export function formatHelpMessage(): string {
     "• `/session` — Show current session diagnostics: session ID, active/fallback model, token/cache/cost usage, active schedules, and active hooks.",
     "• `/schedules` — List all schedules (active and inactive) in this session.",
     "• `/schedules-log [-n <count>]` — Show recent schedule run logs (default 20, max 200, e.g. `/schedules-log -n 100`).",
+    "• `/history [-n <count>] [--thinking]` — Peek into the session's Pi transcript from the last N user messages (default 5, max 50), including assistant monologue, tool calls, and optional full `--thinking` output.",
     "• `/steer <instructions>` — Redirect or interrupt an in-progress assistant turn mid-flight (e.g. `/steer stop searching and summarize what you have`).",
     "• `/stop` (alias `/cancel`) — Abort the active turn and clear queued messages without pausing the session.",
     "• `/compact [instructions]` — Compact conversation context immediately instead of waiting for idle auto-compaction.",
@@ -80,6 +86,7 @@ export class SessionGatekeeper {
   private readonly onThink?: (sessionId: string, chatJid: string, level?: string) => Promise<string> | string;
   private readonly onSchedules?: (sessionId: string, chatJid: string) => Promise<string> | string;
   private readonly onSchedulesLog?: (sessionId: string, chatJid: string, limit: number) => Promise<string> | string;
+  private readonly onHistory?: (sessionId: string, chatJid: string, options: HistoryCommandOptions) => Promise<string> | string;
   private readonly audioTranscriptionEnabled: boolean;
 
   private readonly initRegex = /^\/init-session\s+(\S+)(?:\s+([0-9a-f-]{36}))?$/i;
@@ -98,6 +105,7 @@ export class SessionGatekeeper {
     this.onThink = options.onThink;
     this.onSchedules = options.onSchedules;
     this.onSchedulesLog = options.onSchedulesLog;
+    this.onHistory = options.onHistory;
     this.audioTranscriptionEnabled = options.audioTranscriptionEnabled ?? false;
   }
 
@@ -271,6 +279,31 @@ export class SessionGatekeeper {
           type: "reply",
           text: formatHelpMessage(),
           sessionId: activeSession.id,
+        },
+      };
+    }
+
+    const historyMatch = cleanCommand.match(/^\/history(?:\s+(.*))?$/i);
+    if (historyMatch) {
+      const parsed = parseHistoryCommandArgs(historyMatch[1] ?? "");
+      if (!parsed.ok) {
+        return {
+          kind: "immediate",
+          decision: {
+            type: "reply",
+            text: parsed.usage,
+            sessionId: activeSession.id,
+          },
+        };
+      }
+      const sessionId = activeSession.id;
+      return {
+        kind: "deferred",
+        run: async () => {
+          const text = this.onHistory
+            ? await this.onHistory(sessionId, msg.chatJid, parsed.options)
+            : "Session history is not configured for this session.";
+          return { type: "reply", text, sessionId };
         },
       };
     }
