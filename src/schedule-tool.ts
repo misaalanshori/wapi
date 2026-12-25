@@ -7,12 +7,13 @@ export function registerScheduleTool(sessionId: string, engine: SchedulerEngine)
       name: "schedule",
       label: "Scheduler",
       description:
-        "Self-managed scheduling for future wake-ups. Actions: create, list, cancel. A fired schedule sends its output straight to the WhatsApp chat.",
+        "Self-managed scheduling for future wake-ups. Actions: create, list, cancel, history. A fired schedule sends its output straight to the WhatsApp chat.",
       parameters: Type.Object({
         action: Type.Union([
           Type.Literal("create"),
           Type.Literal("list"),
           Type.Literal("cancel"),
+          Type.Literal("history"),
         ]),
         kind: Type.Optional(
           Type.Union([Type.Literal("once"), Type.Literal("recurring")], {
@@ -40,7 +41,14 @@ export function registerScheduleTool(sessionId: string, engine: SchedulerEngine)
           Type.Number({ description: "Relative seconds in future for once kind" })
         ),
         id: Type.Optional(
-          Type.String({ description: "Required for 'cancel': the schedule ID to cancel" })
+          Type.String({
+            description: "Required for 'cancel'; optional filter for 'history' (schedule ID)",
+          })
+        ),
+        limit: Type.Optional(
+          Type.Number({
+            description: "Optional for 'history': max runs to return (default 20, max 200)",
+          })
         ),
       }),
       execute: async (_toolCallId: string, params: any) => {
@@ -119,6 +127,43 @@ export function registerScheduleTool(sessionId: string, engine: SchedulerEngine)
               }
               return {
                 content: [{ type: "text", text: `Schedule ${params.id} canceled.` }],
+              };
+            }
+
+            case "history": {
+              const limit =
+                typeof params.limit === "number" && Number.isFinite(params.limit)
+                  ? Math.min(200, Math.max(1, Math.trunc(params.limit)))
+                  : 20;
+              const runs = await engine.listScheduleRuns(sessionId, {
+                scheduleId: params.id || undefined,
+                limit,
+              });
+              if (runs.length === 0) {
+                return {
+                  content: [
+                    {
+                      type: "text",
+                      text: params.id
+                        ? `No recorded runs found for schedule ${params.id}.`
+                        : "No schedule runs recorded for this session yet.",
+                    },
+                  ],
+                };
+              }
+              const lines = runs.map((r) => {
+                const dur =
+                  r.durationMs !== null && r.durationMs !== undefined ? ` | ${r.durationMs}ms` : "";
+                const errPart = r.error ? ` — ${r.error}` : "";
+                return `- [${r.status.toUpperCase()}] ${r.firedAt} | ${r.label || r.scheduleId} (${r.kind}, ${r.triggerType}${dur})${errPart}`;
+              });
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: `Schedule run history (${runs.length} shown, limit ${limit}):\n\n${lines.join("\n")}`,
+                  },
+                ],
               };
             }
 

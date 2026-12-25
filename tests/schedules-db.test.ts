@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import Database from "better-sqlite3";
 import { SchedulesDatabase } from "../src/schedules-db.js";
 import fs from "fs/promises";
 import path from "path";
@@ -86,5 +87,117 @@ describe("SchedulesDatabase", () => {
     const updated = db.getSchedule("sched-once");
     expect(updated?.enabled).toBe(0);
     expect(updated?.lastFiredAt).toBe(fireTime);
+  });
+
+  it("upgrades a legacy schedules.sqlite additively without losing existing schedules", async () => {
+    const legacyPath = path.join(tmpDir, "legacy.sqlite");
+    const raw = new Database(legacyPath);
+    raw.exec(`
+      CREATE TABLE schedules (
+        id             TEXT PRIMARY KEY,
+        label          TEXT,
+        kind           TEXT NOT NULL CHECK (kind IN ('once','recurring')),
+        cron_expr      TEXT,
+        prompt         TEXT NOT NULL,
+        created_at     TEXT NOT NULL,
+        next_fire_at   TEXT NOT NULL,
+        last_fired_at  TEXT,
+        enabled        INTEGER NOT NULL DEFAULT 1
+      );
+      INSERT INTO schedules (id, label, kind, cron_expr, prompt, created_at, next_fire_at, last_fired_at, enabled)
+      VALUES ('legacy-1', 'Old Job', 'recurring', '0 9 * * *', 'Say hi', '2026-01-01T00:00:00.000Z', '2026-01-02T02:00:00.000Z', NULL, 1);
+    `);
+    raw.close();
+
+    const migrated = new SchedulesDatabase(legacyPath);
+    try {
+      const existing = migrated.getSchedule("legacy-1");
+      expect(existing?.label).toBe("Old Job");
+      expect(existing?.prompt).toBe("Say hi");
+      expect(migrated.listRuns()).toEqual([]);
+
+      const runId = migrated.recordRunStart({
+        scheduleId: "legacy-1",
+        label: "Old Job",
+        kind: "recurring",
+        triggerType: "scheduled",
+        firedAt: "2026-01-02T02:00:00.000Z",
+      });
+      migrated.completeRun(runId, {
+        status: "succeeded",
+        durationMs: 120,
+      });
+
+      const runs = migrated.listRuns({ scheduleId: "legacy-1" });
+      expect(runs).toHaveLength(1);
+      expect(runs[0].status).toBe("succeeded");
+      expect(runs[0].durationMs).toBe(120);
+    } finally {
+      migrated.close();
+    }
+  });
+
+  it("lists all schedules (active and inactive), records skipped/failed runs, and prunes old logs", () => {
+    db.createSchedule({
+      id: "s-active",
+      label: "Active",
+      kind: "once",
+      prompt: "Active task",
+      nextFireAt: "2026-02-01T00:00:00.000Z",
+    });
+    db.createSchedule({
+      id: "s-done",
+      label: "Done",
+      kind: "once",
+      prompt: "Done task",
+      nextFireAt: "2026-01-01T00:00:00.000Z",
+    });
+    db.cancelSchedule("s-done");
+
+    const all = db.listAllSchedules();
+    expect(all.map((s) => s.id)).toEqual(["s-active", "s-done"]);
+
+    const id1 = db.recordRunStart({
+      scheduleId: "s-active",
+      label: "Active",
+      kind: "once",
+      triggerType: "scheduled",
+      firedAt: "2026-01-01T00:00:01.000Z",
+      maxRuns: 3,
+    });
+    db.completeRun(id1, { status: "failed", durationMs: 45, error: "boom" });
+
+    db.recordSkippedRun({
+      scheduleId: "s-active",
+      label: "Active",
+      kind: "once",
+      triggerType: "skipped_paused",
+      firedAt: "2026-01-01T00:00:02.000Z",
+      note: "Session paused",
+      maxRuns: 3,
+    });
+    db.recordRunStart({
+      scheduleId: "s-done",
+      label: "Done",
+      kind: "once",
+      triggerType: "catch_up",
+      firedAt: "2026-01-01T00:00:03.000Z",
+      maxRuns: 3,
+    });
+    db.recordSkippedRun({
+      scheduleId: "s-done",
+      label: "Done",
+      kind: "once",
+      triggerType: "missed_restart",
+      firedAt: "2026-01-01T00:00:04.000Z",
+      maxRuns: 3,
+    });
+
+    const runs = db.listRuns({ limit: 10 });
+    expect(runs).toHaveLength(3);
+    expect(runs[0].triggerType).toBe("missed_restart");
+    expect(runs[1].triggerType).toBe("catch_up");
+    expect(runs[2].triggerType).toBe("skipped_paused");
+    expect(db.listRuns({ scheduleId: "s-done" })).toHaveLength(2);
   });
 });

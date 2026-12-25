@@ -2,8 +2,91 @@ import fs from "fs/promises";
 import path from "path";
 import crypto from "crypto";
 import { CronExpressionParser } from "cron-parser";
-import { SchedulesDatabase, type ScheduleRecord } from "./schedules-db.js";
+import {
+  SchedulesDatabase,
+  type ScheduleRecord,
+  type ScheduleRunRecord,
+} from "./schedules-db.js";
 import type { SessionRegistry } from "./session-registry.js";
+
+function formatTimestampInTz(iso: string, tz: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  try {
+    return new Intl.DateTimeFormat("sv-SE", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(date);
+  } catch {
+    return iso;
+  }
+}
+
+export function formatSchedulesList(records: ScheduleRecord[], tz: string): string {
+  if (records.length === 0) {
+    return "No schedules found for this session.";
+  }
+
+  const active = records.filter((r) => r.enabled === 1);
+  const inactive = records.filter((r) => r.enabled === 0);
+  const sections: string[] = [`*Schedules for this session* (${active.length} active, ${inactive.length} inactive)`];
+
+  const formatEntry = (rec: ScheduleRecord): string => {
+    const title = rec.label ? `*${rec.label}*` : `\`${rec.id}\``;
+    const idPart = rec.label ? ` (\`${rec.id}\`)` : "";
+    const status = rec.enabled === 1 ? "ACTIVE" : "INACTIVE";
+    const kindPart = rec.kind === "recurring" && rec.cronExpr ? `recurring \`${rec.cronExpr}\`` : rec.kind;
+    const timePart =
+      rec.enabled === 1
+        ? `Next: ${formatTimestampInTz(rec.nextFireAt, tz)} (${tz})`
+        : rec.lastFiredAt
+        ? `Last fired: ${formatTimestampInTz(rec.lastFiredAt, tz)} (${tz})`
+        : `Was due: ${formatTimestampInTz(rec.nextFireAt, tz)} (${tz})`;
+    const promptPreview = rec.prompt.length > 100 ? `${rec.prompt.slice(0, 97)}...` : rec.prompt;
+    return `• [${status}] ${title}${idPart}\n  ${kindPart} | ${timePart}\n  Prompt: "${promptPreview}"`;
+  };
+
+  if (active.length > 0) {
+    sections.push("", "*Active*", ...active.map(formatEntry));
+  }
+  if (inactive.length > 0) {
+    sections.push("", "*Inactive / Completed*", ...inactive.map(formatEntry));
+  }
+  return sections.join("\n");
+}
+
+export function formatScheduleRunsLog(
+  runs: ScheduleRunRecord[],
+  limit: number,
+  tz: string
+): string {
+  if (runs.length === 0) {
+    return "No schedule runs recorded for this session yet.";
+  }
+
+  const lines = [
+    `*Schedule Run Log* (showing ${runs.length}, limit ${limit}, ${tz})`,
+    "",
+  ];
+
+  for (const run of runs) {
+    const ts = formatTimestampInTz(run.firedAt, tz);
+    const name = run.label || run.scheduleId;
+    const dur =
+      run.durationMs !== null && run.durationMs !== undefined ? ` | ${run.durationMs}ms` : "";
+    const detail = run.error ? ` — ${run.error}` : "";
+    lines.push(
+      `• [${run.status.toUpperCase()}] ${ts} | ${name} (${run.kind}, ${run.triggerType}${dur})${detail}`
+    );
+  }
+  return lines.join("\n");
+}
 
 export interface ScheduledFireEvent {
   sessionId: string;
@@ -117,6 +200,18 @@ export class SchedulerEngine {
               const nextDate = parser.next().toDate();
               fireAtMs = nextDate.getTime();
               db.markFired(rec.id, new Date(rec.nextFireAt).toISOString(), nextDate.toISOString());
+              try {
+                db.recordSkippedRun({
+                  scheduleId: rec.id,
+                  label: rec.label,
+                  kind: rec.kind,
+                  triggerType: "missed_restart",
+                  firedAt: rec.nextFireAt,
+                  note: "Advanced past missed occurrence on startup",
+                });
+              } catch {
+                // non-fatal to scheduler startup
+              }
             } catch {
               continue;
             }
@@ -212,10 +307,49 @@ export class SchedulerEngine {
     }
   }
 
+  getTimezone(): string {
+    return this.tz;
+  }
+
   async listSchedules(sessionId: string): Promise<ScheduleRecord[]> {
     const db = this.getSessionDb(sessionId);
     try {
       return db.listEnabledSchedules();
+    } finally {
+      db.close();
+    }
+  }
+
+  async listAllSchedules(sessionId: string): Promise<ScheduleRecord[]> {
+    const sessionDbPath = path.join(this.dataDir, "sessions", sessionId, "schedules.sqlite");
+    try {
+      await fs.access(sessionDbPath);
+    } catch {
+      return [];
+    }
+
+    const db = this.getSessionDb(sessionId);
+    try {
+      return db.listAllSchedules();
+    } finally {
+      db.close();
+    }
+  }
+
+  async listScheduleRuns(
+    sessionId: string,
+    options?: { scheduleId?: string; limit?: number }
+  ): Promise<ScheduleRunRecord[]> {
+    const sessionDbPath = path.join(this.dataDir, "sessions", sessionId, "schedules.sqlite");
+    try {
+      await fs.access(sessionDbPath);
+    } catch {
+      return [];
+    }
+
+    const db = this.getSessionDb(sessionId);
+    try {
+      return db.listRuns(options);
     } finally {
       db.close();
     }
@@ -254,14 +388,29 @@ export class SchedulerEngine {
         }
 
         if (rec.kind === "once" && fireAtMs <= now) {
-          const formattedPrompt = `[Scheduled task "${rec.label || rec.id}" fired at ${new Date().toISOString()} (catch-up)] ${rec.prompt}`;
-          db.markFired(rec.id, new Date().toISOString(), null);
+          const firedAtIso = new Date().toISOString();
+          const formattedPrompt = `[Scheduled task "${rec.label || rec.id}" fired at ${firedAtIso} (catch-up)] ${rec.prompt}`;
+          db.markFired(rec.id, firedAtIso, null);
+          let runId: number | null = null;
+          try {
+            runId = db.recordRunStart({
+              scheduleId: rec.id,
+              label: rec.label,
+              kind: rec.kind,
+              triggerType: "catch_up",
+              firedAt: firedAtIso,
+            });
+          } catch {
+            // non-fatal to execution
+          }
 
           this.heap = this.heap.filter(
             (i) => !(i.sessionId === sessionId && i.scheduleId === rec.id)
           );
 
           this.inFlightKeys.add(flightKey);
+          const startedMs = Date.now();
+          let runError: string | null = null;
           try {
             await this.onFire({
               sessionId,
@@ -269,8 +418,21 @@ export class SchedulerEngine {
               scheduleId: rec.id,
               prompt: formattedPrompt,
             });
+          } catch (err) {
+            runError = err instanceof Error ? err.message : String(err);
           } finally {
             this.inFlightKeys.delete(flightKey);
+            if (runId !== null) {
+              try {
+                db.completeRun(runId, {
+                  status: runError === null ? "succeeded" : "failed",
+                  durationMs: Date.now() - startedMs,
+                  error: runError,
+                });
+              } catch {
+                // non-fatal to execution
+              }
+            }
           }
         } else if (rec.kind === "recurring" && fireAtMs <= now && rec.cronExpr) {
           try {
@@ -280,6 +442,18 @@ export class SchedulerEngine {
             });
             const nextDate = parser.next().toDate();
             db.markFired(rec.id, new Date(rec.nextFireAt).toISOString(), nextDate.toISOString());
+            try {
+              db.recordSkippedRun({
+                scheduleId: rec.id,
+                label: rec.label,
+                kind: rec.kind,
+                triggerType: "skipped_paused",
+                firedAt: rec.nextFireAt,
+                note: "Advanced past missed occurrence while paused",
+              });
+            } catch {
+              // non-fatal to execution
+            }
 
             this.heap = this.heap.filter(
               (i) => !(i.sessionId === sessionId && i.scheduleId === rec.id)
@@ -359,6 +533,7 @@ export class SchedulerEngine {
         let shouldFire = false;
         let formattedPrompt = "";
         let nextRecurringFireAt: number | null = null;
+        let runId: number | null = null;
 
         const db = this.getSessionDb(item.sessionId);
         try {
@@ -375,29 +550,66 @@ export class SchedulerEngine {
               // Preserve enabled=1 in SQLite so catchUpSession fires it when resumed
               continue;
             }
-            db.markFired(sched.id, new Date().toISOString(), null);
+            const firedAtIso = new Date().toISOString();
+            db.markFired(sched.id, firedAtIso, null);
+            try {
+              runId = db.recordRunStart({
+                scheduleId: sched.id,
+                label: sched.label,
+                kind: sched.kind,
+                triggerType: item.catchUp ? "catch_up" : "scheduled",
+                firedAt: firedAtIso,
+              });
+            } catch {
+              // non-fatal to execution
+            }
             shouldFire = true;
             chatJid = session!.chatJid;
             formattedPrompt = item.catchUp
-              ? `[Scheduled task "${sched.label || sched.id}" fired at ${new Date().toISOString()} (catch-up)] ${sched.prompt}`
-              : `[Scheduled task "${sched.label || sched.id}" fired at ${new Date().toISOString()}] ${sched.prompt}`;
+              ? `[Scheduled task "${sched.label || sched.id}" fired at ${firedAtIso} (catch-up)] ${sched.prompt}`
+              : `[Scheduled task "${sched.label || sched.id}" fired at ${firedAtIso}] ${sched.prompt}`;
           } else if (sched.kind === "recurring" && sched.cronExpr) {
+            const firedAtIso = new Date().toISOString();
             try {
               const parser = CronExpressionParser.parse(sched.cronExpr, {
                 tz: this.tz,
                 currentDate: new Date(),
               });
               const nextDate = parser.next().toDate();
-              db.markFired(sched.id, new Date().toISOString(), nextDate.toISOString());
+              db.markFired(sched.id, firedAtIso, nextDate.toISOString());
               nextRecurringFireAt = nextDate.getTime();
             } catch {
               db.cancelSchedule(sched.id);
               continue;
             }
             if (isActive) {
+              try {
+                runId = db.recordRunStart({
+                  scheduleId: sched.id,
+                  label: sched.label,
+                  kind: sched.kind,
+                  triggerType: "scheduled",
+                  firedAt: firedAtIso,
+                });
+              } catch {
+                // non-fatal to execution
+              }
               shouldFire = true;
               chatJid = session!.chatJid;
-              formattedPrompt = `[Scheduled task "${sched.label || sched.id}" fired at ${new Date().toISOString()}] ${sched.prompt}`;
+              formattedPrompt = `[Scheduled task "${sched.label || sched.id}" fired at ${firedAtIso}] ${sched.prompt}`;
+            } else {
+              try {
+                db.recordSkippedRun({
+                  scheduleId: sched.id,
+                  label: sched.label,
+                  kind: sched.kind,
+                  triggerType: "skipped_paused",
+                  firedAt: firedAtIso,
+                  note: "Session paused",
+                });
+              } catch {
+                // non-fatal to execution
+              }
             }
           }
         } finally {
@@ -414,6 +626,8 @@ export class SchedulerEngine {
 
         if (shouldFire && !this.isStopped) {
           this.inFlightKeys.add(flightKey);
+          const startedMs = Date.now();
+          let runError: string | null = null;
           try {
             await this.onFire({
               sessionId: item.sessionId,
@@ -421,10 +635,26 @@ export class SchedulerEngine {
               scheduleId: sched!.id,
               prompt: formattedPrompt,
             });
-          } catch {
-            // non-fatal to engine
+          } catch (err) {
+            runError = err instanceof Error ? err.message : String(err);
           } finally {
             this.inFlightKeys.delete(flightKey);
+            if (runId !== null) {
+              try {
+                const logDb = this.getSessionDb(item.sessionId);
+                try {
+                  logDb.completeRun(runId, {
+                    status: runError === null ? "succeeded" : "failed",
+                    durationMs: Date.now() - startedMs,
+                    error: runError,
+                  });
+                } finally {
+                  logDb.close();
+                }
+              } catch {
+                // non-fatal to execution
+              }
+            }
           }
         }
       }

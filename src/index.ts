@@ -1103,6 +1103,7 @@ export async function main() {
         await agentManager.deliverMessage(item.sessionId, item.chatJid, item.prompt, waLink);
       } catch (err) {
         logger.error({ err, sessionId: item.sessionId }, "Failed to deliver scheduled prompt to chat");
+        throw err;
       }
     },
   });

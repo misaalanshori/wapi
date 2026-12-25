@@ -161,4 +161,114 @@ describe("SchedulerEngine", () => {
     expect(await engine.cancelSchedule(sessionId, created.id)).toBe(false);
     expect(await engine.cancelSchedule(sessionId, "nonexistent-id")).toBe(false);
   });
+
+  it("records succeeded, failed, catch-up, and skipped runs without creating DBs on empty sessions", async () => {
+    // Reading from a session with no schedules.sqlite returns [] without creating the file
+    expect(await engine.listAllSchedules("missing-session")).toEqual([]);
+    expect(await engine.listScheduleRuns("missing-session")).toEqual([]);
+    await expect(
+      fs.access(path.join(tmpDir, "sessions", "missing-session", "schedules.sqlite"))
+    ).rejects.toThrow();
+
+    // Succeeded scheduled run
+    const okSession = "session-run-ok";
+    registry.createSession(okSession, "chat-ok@s.whatsapp.net");
+    await fs.mkdir(path.join(tmpDir, "sessions", okSession), { recursive: true });
+    const createdOk = await engine.createSchedule(okSession, {
+      kind: "once",
+      label: "Hydrate",
+      prompt: "Drink water",
+      runInSeconds: 0.03,
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    const okRuns = await engine.listScheduleRuns(okSession);
+    expect(okRuns).toHaveLength(1);
+    expect(okRuns[0].scheduleId).toBe(createdOk.id);
+    expect(okRuns[0].status).toBe("succeeded");
+    expect(okRuns[0].triggerType).toBe("scheduled");
+    expect(okRuns[0].durationMs).toBeGreaterThanOrEqual(0);
+
+    // Failed run when onFire throws
+    const failEngine = new SchedulerEngine({
+      dataDir: tmpDir,
+      registry,
+      tz: "UTC",
+      minScheduleIntervalSeconds: 60,
+      maxSchedulesPerSession: 5,
+      onFire: async () => {
+        throw new Error("delivery exploded");
+      },
+    });
+    try {
+      const failSession = "session-run-fail";
+      registry.createSession(failSession, "chat-fail@s.whatsapp.net");
+      await fs.mkdir(path.join(tmpDir, "sessions", failSession), { recursive: true });
+      await failEngine.createSchedule(failSession, {
+        kind: "once",
+        label: "Broken Job",
+        prompt: "Will fail",
+        runInSeconds: 0.03,
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      const failRuns = await failEngine.listScheduleRuns(failSession);
+      expect(failRuns).toHaveLength(1);
+      expect(failRuns[0].status).toBe("failed");
+      expect(failRuns[0].error).toContain("delivery exploded");
+
+      // Catch-up one-shot and skipped recurring on resume
+      const cuSession = "session-run-cu";
+      registry.createSession(cuSession, "chat-cu@s.whatsapp.net");
+      const cuDir = path.join(tmpDir, "sessions", cuSession);
+      await fs.mkdir(cuDir, { recursive: true });
+      const cuDb = new SchedulesDatabase(path.join(cuDir, "schedules.sqlite"));
+      cuDb.createSchedule({
+        id: "cu-once",
+        label: "Missed Once",
+        kind: "once",
+        prompt: "Run late",
+        nextFireAt: new Date(Date.now() - 120_000).toISOString(),
+      });
+      cuDb.createSchedule({
+        id: "cu-rec",
+        label: "Missed Cron",
+        kind: "recurring",
+        cronExpr: "0 8 * * *",
+        prompt: "Morning",
+        nextFireAt: new Date(Date.now() - 86_400_000).toISOString(),
+      });
+      cuDb.close();
+
+      await failEngine.catchUpSession(cuSession);
+      const cuRuns = await failEngine.listScheduleRuns(cuSession);
+      expect(cuRuns).toHaveLength(2);
+      expect(cuRuns.find((r) => r.scheduleId === "cu-once")?.triggerType).toBe("catch_up");
+      expect(cuRuns.find((r) => r.scheduleId === "cu-once")?.status).toBe("failed");
+      expect(cuRuns.find((r) => r.scheduleId === "cu-rec")?.triggerType).toBe("skipped_paused");
+      expect(cuRuns.find((r) => r.scheduleId === "cu-rec")?.status).toBe("skipped");
+    } finally {
+      failEngine.stop();
+    }
+
+    // Missed recurring on startup logs missed_restart
+    const restartSession = "session-run-restart";
+    registry.createSession(restartSession, "chat-restart@s.whatsapp.net");
+    const restartDir = path.join(tmpDir, "sessions", restartSession);
+    await fs.mkdir(restartDir, { recursive: true });
+    const restartDb = new SchedulesDatabase(path.join(restartDir, "schedules.sqlite"));
+    restartDb.createSchedule({
+      id: "rec-restart",
+      label: "Daily",
+      kind: "recurring",
+      cronExpr: "0 8 * * *",
+      prompt: "Daily note",
+      nextFireAt: new Date(Date.now() - 86_400_000).toISOString(),
+    });
+    restartDb.close();
+
+    await engine.start();
+    const restartRuns = await engine.listScheduleRuns(restartSession);
+    expect(restartRuns).toHaveLength(1);
+    expect(restartRuns[0].triggerType).toBe("missed_restart");
+    expect(restartRuns[0].status).toBe("skipped");
+  });
 });
