@@ -26,6 +26,8 @@ export interface SessionGatekeeperOptions {
   onStop?: (sessionId: string, chatJid: string) => Promise<string> | string;
   onCompact?: (sessionId: string, chatJid: string, instructions?: string) => Promise<string> | string;
   onThink?: (sessionId: string, chatJid: string, level?: string) => Promise<string> | string;
+  onSchedules?: (sessionId: string, chatJid: string) => Promise<string> | string;
+  onSchedulesLog?: (sessionId: string, chatJid: string, limit: number) => Promise<string> | string;
   audioTranscriptionEnabled?: boolean;
 }
 
@@ -40,6 +42,8 @@ export function formatHelpMessage(): string {
     "• `/init-session <secret> [uuid]` — Start a new session in an uninitialized chat, or resume/move an existing session by UUID (requires `<secret>`). In an active chat, shows your current session ID.",
     "• `/deinit-session` — Pause the active session in this chat (stops scheduled tasks and hooks from firing here, and prints the session ID to resume later without losing files or memory).",
     "• `/session` — Show current session diagnostics: session ID, active/fallback model, token/cache/cost usage, active schedules, and active hooks.",
+    "• `/schedules` — List all schedules (active and inactive) in this session.",
+    "• `/schedules-log [-n <count>]` — Show recent schedule run logs (default 20, max 200, e.g. `/schedules-log -n 100`).",
     "• `/steer <instructions>` — Redirect or interrupt an in-progress assistant turn mid-flight (e.g. `/steer stop searching and summarize what you have`).",
     "• `/stop` (alias `/cancel`) — Abort the active turn and clear queued messages without pausing the session.",
     "• `/compact [instructions]` — Compact conversation context immediately instead of waiting for idle auto-compaction.",
@@ -74,6 +78,8 @@ export class SessionGatekeeper {
   private readonly onStop?: (sessionId: string, chatJid: string) => Promise<string> | string;
   private readonly onCompact?: (sessionId: string, chatJid: string, instructions?: string) => Promise<string> | string;
   private readonly onThink?: (sessionId: string, chatJid: string, level?: string) => Promise<string> | string;
+  private readonly onSchedules?: (sessionId: string, chatJid: string) => Promise<string> | string;
+  private readonly onSchedulesLog?: (sessionId: string, chatJid: string, limit: number) => Promise<string> | string;
   private readonly audioTranscriptionEnabled: boolean;
 
   private readonly initRegex = /^\/init-session\s+(\S+)(?:\s+([0-9a-f-]{36}))?$/i;
@@ -90,6 +96,8 @@ export class SessionGatekeeper {
     this.onStop = options.onStop;
     this.onCompact = options.onCompact;
     this.onThink = options.onThink;
+    this.onSchedules = options.onSchedules;
+    this.onSchedulesLog = options.onSchedulesLog;
     this.audioTranscriptionEnabled = options.audioTranscriptionEnabled ?? false;
   }
 
@@ -263,6 +271,50 @@ export class SessionGatekeeper {
           type: "reply",
           text: formatHelpMessage(),
           sessionId: activeSession.id,
+        },
+      };
+    }
+
+    if (/^\/schedules$/i.test(cleanCommand)) {
+      const sessionId = activeSession.id;
+      return {
+        kind: "deferred",
+        run: async () => {
+          const text = this.onSchedules
+            ? await this.onSchedules(sessionId, msg.chatJid)
+            : "Schedule listing is not configured for this session.";
+          return { type: "reply", text, sessionId };
+        },
+      };
+    }
+
+    const schedulesLogMatch = cleanCommand.match(/^\/schedules-log(?:\s+(.*))?$/i);
+    if (schedulesLogMatch) {
+      const arg = schedulesLogMatch[1]?.trim() || "";
+      let limit = 20;
+      if (arg) {
+        const parsedMatch = arg.match(/^(?:-n(?:\s+|=))?(\d+)$/i);
+        const parsed = parsedMatch ? Number.parseInt(parsedMatch[1], 10) : Number.NaN;
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          return {
+            kind: "immediate",
+            decision: {
+              type: "reply",
+              text: "Usage: /schedules-log [-n <count>] (default 20, max 200, e.g. /schedules-log -n 100)",
+              sessionId: activeSession.id,
+            },
+          };
+        }
+        limit = Math.min(200, parsed);
+      }
+      const sessionId = activeSession.id;
+      return {
+        kind: "deferred",
+        run: async () => {
+          const text = this.onSchedulesLog
+            ? await this.onSchedulesLog(sessionId, msg.chatJid, limit)
+            : "Schedule run logs are not configured for this session.";
+          return { type: "reply", text, sessionId };
         },
       };
     }

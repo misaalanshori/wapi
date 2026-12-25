@@ -12,7 +12,11 @@ import { initModelRuntime } from "./model-runtime.js";
 import { SessionRegistry } from "./session-registry.js";
 import { SessionGatekeeper } from "./session-gatekeeper.js";
 import { AgentSessionManager, type ImageContent } from "./agent-session-manager.js";
-import { SchedulerEngine } from "./scheduler-engine.js";
+import {
+  SchedulerEngine,
+  formatSchedulesList,
+  formatScheduleRunsLog,
+} from "./scheduler-engine.js";
 import { MediaManager, type SavedAudio } from "./media-manager.js";
 import { AsrEngine, type AsrTranscriptionResult } from "./asr-engine.js";
 import { isMessageAddressed } from "./addressing-gate.js";
@@ -1222,6 +1226,14 @@ export async function main() {
     },
     onThink: async (sessionId, chatJid, level) => {
       return agentManager.setSessionThinkingLevel(sessionId, chatJid, level);
+    },
+    onSchedules: async (sessionId) => {
+      const records = await scheduler.listAllSchedules(sessionId);
+      return formatSchedulesList(records, scheduler.getTimezone());
+    },
+    onSchedulesLog: async (sessionId, _chatJid, limit) => {
+      const runs = await scheduler.listScheduleRuns(sessionId, { limit });
+      return formatScheduleRunsLog(runs, limit, scheduler.getTimezone());
     },
     audioTranscriptionEnabled: asrEngine.isAvailable(),
   });
