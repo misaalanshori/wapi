@@ -23,9 +23,9 @@ describe("/schedules and /schedules-log commands", () => {
     db.close();
   });
 
-  it("documents /schedules and /schedules-log in /help", () => {
+  it("documents /schedules --inactive and /schedules-log in /help", () => {
     const help = formatHelpMessage();
-    expect(help).toContain("/schedules");
+    expect(help).toContain("/schedules [--inactive]");
     expect(help).toContain("/schedules-log");
   });
 
@@ -47,7 +47,27 @@ describe("/schedules and /schedules-log commands", () => {
       text: "/schedules",
     });
     expect(listRes).toEqual({ type: "reply", text: "SCHEDULES_OUT", sessionId });
-    expect(onSchedules).toHaveBeenCalledWith(sessionId, chatJid);
+    expect(onSchedules).toHaveBeenLastCalledWith(sessionId, chatJid, false);
+
+    const listInactiveRes = await gatekeeper.handleMessage({
+      chatJid,
+      senderJid: chatJid,
+      text: "/schedules --inactive",
+    });
+    expect(listInactiveRes).toEqual({ type: "reply", text: "SCHEDULES_OUT", sessionId });
+    expect(onSchedules).toHaveBeenLastCalledWith(sessionId, chatJid, true);
+
+    const badSchedCalls = onSchedules.mock.calls.length;
+    const badSchedRes = await gatekeeper.handleMessage({
+      chatJid,
+      senderJid: chatJid,
+      text: "/schedules --bogus",
+    });
+    expect(badSchedRes.type).toBe("reply");
+    if (badSchedRes.type === "reply") {
+      expect(badSchedRes.text).toContain("Usage: /schedules [--inactive]");
+    }
+    expect(onSchedules).toHaveBeenCalledTimes(badSchedCalls);
 
     // Default limit = 20
     const logDefault = await gatekeeper.handleMessage({
@@ -117,36 +137,50 @@ describe("/schedules and /schedules-log commands", () => {
   });
 
   it("formats schedule lists and run logs cleanly in the configured timezone", () => {
-    expect(formatSchedulesList([], "Asia/Jakarta")).toContain("No schedules found");
+    expect(formatSchedulesList([], "Asia/Jakarta")).toContain("No active schedules");
+    expect(formatSchedulesList([], "Asia/Jakarta", true)).toContain("No schedules found");
     expect(formatScheduleRunsLog([], 20, "Asia/Jakarta")).toContain("No schedule runs recorded");
 
-    const listText = formatSchedulesList(
-      [
-        {
-          id: "id-active",
-          label: "Morning Brief",
-          kind: "recurring",
-          cronExpr: "0 8 * * *",
-          prompt: "Summarize today's calendar and emails",
-          createdAt: "2026-12-20T00:00:00.000Z",
-          nextFireAt: "2026-12-26T01:00:00.000Z",
-          lastFiredAt: "2026-12-25T01:00:00.000Z",
-          enabled: 1,
-        },
-        {
-          id: "id-done",
-          label: null,
-          kind: "once",
-          cronExpr: null,
-          prompt: "One-off reminder",
-          createdAt: "2026-12-20T00:00:00.000Z",
-          nextFireAt: "2026-12-21T01:00:00.000Z",
-          lastFiredAt: "2026-12-21T01:00:02.000Z",
-          enabled: 0,
-        },
-      ],
-      "Asia/Jakarta"
-    );
+    const sampleRecords = [
+      {
+        id: "id-active",
+        label: "Morning Brief",
+        kind: "recurring" as const,
+        cronExpr: "0 8 * * *",
+        prompt: "Summarize today's calendar and emails",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        nextFireAt: "2026-12-26T01:00:00.000Z",
+        lastFiredAt: "2026-12-25T01:00:00.000Z",
+        enabled: 1,
+      },
+      {
+        id: "id-done",
+        label: null,
+        kind: "once" as const,
+        cronExpr: null,
+        prompt: "One-off reminder",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        nextFireAt: "2026-12-21T01:00:00.000Z",
+        lastFiredAt: "2026-12-21T01:00:02.000Z",
+        enabled: 0,
+      },
+    ];
+
+    // Default: active only, with subtle hint about hidden inactive schedules
+    const activeOnlyText = formatSchedulesList(sampleRecords, "Asia/Jakarta");
+    expect(activeOnlyText).toContain("*Active Schedules* (1)");
+    expect(activeOnlyText).toContain("Morning Brief");
+    expect(activeOnlyText).toContain("2026-12-26 08:00:00");
+    expect(activeOnlyText).not.toContain("id-done");
+    expect(activeOnlyText).toContain("/schedules --inactive");
+
+    // Empty active with hidden inactive
+    const onlyInactiveDefault = formatSchedulesList([sampleRecords[1]], "Asia/Jakarta");
+    expect(onlyInactiveDefault).toContain("No active schedules");
+    expect(onlyInactiveDefault).toContain("/schedules --inactive");
+
+    // With --inactive: shows both active and inactive sections
+    const listText = formatSchedulesList(sampleRecords, "Asia/Jakarta", true);
     expect(listText).toContain("1 active, 1 inactive");
     expect(listText).toContain("Morning Brief");
     expect(listText).toContain("2026-12-26 08:00:00");

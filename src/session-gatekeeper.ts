@@ -30,7 +30,7 @@ export interface SessionGatekeeperOptions {
   onStop?: (sessionId: string, chatJid: string) => Promise<string> | string;
   onCompact?: (sessionId: string, chatJid: string, instructions?: string) => Promise<string> | string;
   onThink?: (sessionId: string, chatJid: string, level?: string) => Promise<string> | string;
-  onSchedules?: (sessionId: string, chatJid: string) => Promise<string> | string;
+  onSchedules?: (sessionId: string, chatJid: string, includeInactive: boolean) => Promise<string> | string;
   onSchedulesLog?: (sessionId: string, chatJid: string, limit: number) => Promise<string> | string;
   onHistory?: (sessionId: string, chatJid: string, options: HistoryCommandOptions) => Promise<string> | string;
   audioTranscriptionEnabled?: boolean;
@@ -47,7 +47,7 @@ export function formatHelpMessage(): string {
     "• `/init-session <secret> [uuid]` — Start a new session in an uninitialized chat, or resume/move an existing session by UUID (requires `<secret>`). In an active chat, shows your current session ID.",
     "• `/deinit-session` — Pause the active session in this chat (stops scheduled tasks and hooks from firing here, and prints the session ID to resume later without losing files or memory).",
     "• `/session` — Show current session diagnostics: session ID, active/fallback model, token/cache/cost usage, active schedules, and active hooks.",
-    "• `/schedules` — List all schedules (active and inactive) in this session.",
+    "• `/schedules [--inactive]` — List active schedules in this session (pass `--inactive` to also include completed/canceled schedules).",
     "• `/schedules-log [-n <count>]` — Show recent schedule run logs (default 20, max 200, e.g. `/schedules-log -n 100`).",
     "• `/history [-n <count>] [--thinking] [--full|--full-long]` — Peek into the session's Pi transcript from the last N user messages (default 5, max 50). Tool calls default to compact 1-line previews; `--full` shows capped args/results, `--full-long` sends untruncated output, and `--thinking` includes full thinking text.",
     "• `/steer <instructions>` — Redirect or interrupt an in-progress assistant turn mid-flight (e.g. `/steer stop searching and summarize what you have`).",
@@ -84,7 +84,7 @@ export class SessionGatekeeper {
   private readonly onStop?: (sessionId: string, chatJid: string) => Promise<string> | string;
   private readonly onCompact?: (sessionId: string, chatJid: string, instructions?: string) => Promise<string> | string;
   private readonly onThink?: (sessionId: string, chatJid: string, level?: string) => Promise<string> | string;
-  private readonly onSchedules?: (sessionId: string, chatJid: string) => Promise<string> | string;
+  private readonly onSchedules?: (sessionId: string, chatJid: string, includeInactive: boolean) => Promise<string> | string;
   private readonly onSchedulesLog?: (sessionId: string, chatJid: string, limit: number) => Promise<string> | string;
   private readonly onHistory?: (sessionId: string, chatJid: string, options: HistoryCommandOptions) => Promise<string> | string;
   private readonly audioTranscriptionEnabled: boolean;
@@ -308,13 +308,30 @@ export class SessionGatekeeper {
       };
     }
 
-    if (/^\/schedules$/i.test(cleanCommand)) {
+    const schedulesMatch = cleanCommand.match(/^\/schedules(?:\s+(.*))?$/i);
+    if (schedulesMatch) {
+      const arg = schedulesMatch[1]?.trim() || "";
+      let includeInactive = false;
+      if (arg) {
+        if (arg.toLowerCase() === "--inactive") {
+          includeInactive = true;
+        } else {
+          return {
+            kind: "immediate",
+            decision: {
+              type: "reply",
+              text: "Usage: /schedules [--inactive]",
+              sessionId: activeSession.id,
+            },
+          };
+        }
+      }
       const sessionId = activeSession.id;
       return {
         kind: "deferred",
         run: async () => {
           const text = this.onSchedules
-            ? await this.onSchedules(sessionId, msg.chatJid)
+            ? await this.onSchedules(sessionId, msg.chatJid, includeInactive)
             : "Schedule listing is not configured for this session.";
           return { type: "reply", text, sessionId };
         },

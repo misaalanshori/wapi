@@ -28,14 +28,23 @@ function formatTimestampInTz(iso: string, tz: string): string {
   }
 }
 
-export function formatSchedulesList(records: ScheduleRecord[], tz: string): string {
-  if (records.length === 0) {
-    return "No schedules found for this session.";
-  }
-
+export function formatSchedulesList(
+  records: ScheduleRecord[],
+  tz: string,
+  includeInactive = false
+): string {
   const active = records.filter((r) => r.enabled === 1);
   const inactive = records.filter((r) => r.enabled === 0);
-  const sections: string[] = [`*Schedules for this session* (${active.length} active, ${inactive.length} inactive)`];
+
+  if (!includeInactive) {
+    if (active.length === 0) {
+      return inactive.length > 0
+        ? `No active schedules for this session. Use \`/schedules --inactive\` to view ${inactive.length} inactive/completed schedule(s).`
+        : "No active schedules for this session.";
+    }
+  } else if (records.length === 0) {
+    return "No schedules found for this session.";
+  }
 
   const formatEntry = (rec: ScheduleRecord): string => {
     const title = rec.label ? `*${rec.label}*` : `\`${rec.id}\``;
@@ -51,6 +60,25 @@ export function formatSchedulesList(records: ScheduleRecord[], tz: string): stri
     const promptPreview = rec.prompt.length > 100 ? `${rec.prompt.slice(0, 97)}...` : rec.prompt;
     return `• [${status}] ${title}${idPart}\n  ${kindPart} | ${timePart}\n  Prompt: "${promptPreview}"`;
   };
+
+  if (!includeInactive) {
+    const sections: string[] = [
+      `*Active Schedules* (${active.length})`,
+      "",
+      ...active.map(formatEntry),
+    ];
+    if (inactive.length > 0) {
+      sections.push(
+        "",
+        `_${inactive.length} inactive/completed schedule(s) hidden (use /schedules --inactive to view)_`
+      );
+    }
+    return sections.join("\n");
+  }
+
+  const sections: string[] = [
+    `*Schedules for this session* (${active.length} active, ${inactive.length} inactive)`,
+  ];
 
   if (active.length > 0) {
     sections.push("", "*Active*", ...active.map(formatEntry));
